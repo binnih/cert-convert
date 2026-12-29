@@ -1,0 +1,11 @@
+# Never commit certificates or keys
+*.pem
+*.pfx
+*.p12
+*.key
+*.crt
+*.cert
+*.cer
+*.der
+*.p7b
+*.ca-bundle
