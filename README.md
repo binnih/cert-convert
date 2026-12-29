@@ -33,7 +33,7 @@ Converts certificates between PEM, PFX, DER, P7B and HAProxy bundles. One bash s
 - It puts the certificate first and its issuers after it, whatever order they came in.
   P7B and DER conversions have no key to identify the certificate, so they keep the order of the input.
 - It will not overwrite a file unless you put `-f` before the command. Even then it refuses to replace a link or a device.
-  The new file keeps the owner and permissions of the old one, so check that an old key file is not open to everyone.
+  The new file keeps the owner, permissions and `setfacl` rules of the old one, so check that an old key file is not open to everyone.
   Only root can keep another user as the owner. It warns when it could not.
 - It asks for the PFX password. For unattended use, set `CERT_PASSWORD` instead.
 - The `openssl` that comes with macOS (LibreSSL) cannot use letters like ð or é in a PFX password. Install OpenSSL for that.

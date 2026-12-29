@@ -52,18 +52,34 @@ keep_access() { # OLD NEW
     fi
     echo "cert-convert: warning: could not keep the owner of $1, so it belongs to you now" >&2
   fi
+  # A + means extra access rules (setfacl). The group column then shows their upper limit, not
+  # what the group may do, so never copy it: that could let the group read the key.
+  if [[ $mode = *+ ]]; then
+    getfacl -cp -- "$1" 2> /dev/null | setfacl --set-file=- -- "$2" 2> /dev/null ||
+      echo "cert-convert: warning: could not keep the access rules (ACL) of $1, so only its owner can read it now" >&2
+    return
+  fi
   mode="u=${mode:1:3},g=${mode:4:3},o=${mode:7:3}"
   chmod "${mode//-/}" "$2"
 }
 
-# Copy next to the target, then rename, so a failure never leaves half a file.
-save() {
-  # Not local: the EXIT trap removes it.
-  new=$(mktemp "$2.XXXXXX")
-  if ! { cat -- "$1" > "$new" && { [ ! -e "$2" ] || keep_access "$2" "$new"; } && mv -f -- "$new" "$2"; }; then
-    die "could not write $2"
-  fi
-  echo "wrote $2"
+# Copy everything next to its target first, then rename, so a failure never leaves half
+# a file, or a new key beside an old certificate.
+save() { # FILE OUT [FILE OUT]
+  local i=0 out=("$2" ${4+"$4"})
+  while [ $# -gt 0 ]; do
+    # Not local: the EXIT trap removes these.
+    new[i]=$(mktemp "$2.XXXXXX")
+    if ! { cat -- "$1" > "${new[i]}" && { [ ! -e "$2" ] || keep_access "$2" "${new[i]}"; }; }; then
+      die "could not write $2"
+    fi
+    i=$((i + 1))
+    shift 2
+  done
+  for i in "${!new[@]}"; do
+    mv -f -- "${new[i]}" "${out[i]}" || die "could not write ${out[i]}"
+    echo "wrote ${out[i]}"
+  done
 }
 
 # LibreSSL, the openssl in macOS, encodes letters like ð in its own way. Other programs
@@ -141,8 +157,11 @@ build_chain() {
       [ "$(openssl x509 -in "$cert" -noout -subject_hash)" = "$want" ] || continue
       # A CA that renews with a new key keeps its name, so another key ID means the wrong one.
       id=$(key_id "$cert" Subject)
-      if [ "$id" = "$want_id" ]; then next=$cert; break; fi
-      [ -n "$id" ] && [ -n "$want_id" ] || next=$cert
+      [ "$id" = "$want_id" ] || [ -z "$id" ] || [ -z "$want_id" ] || continue
+      # It can also renew with the same key, so use an expired one only if there is no other.
+      openssl x509 -in "$cert" -noout -checkend 0 > /dev/null || { next=${next:-$cert}; continue; }
+      next=$cert
+      [ "$id" != "$want_id" ] || break
     done
     current=$next
   done
@@ -177,9 +196,9 @@ split_pfx() { # IN.pfx CERT_OUT KEY_OUT
   openssl pkey -in "$tmp/all.pem" -out "$tmp/key.pem" 2> /dev/null || die "$1 contains no private key"
   [ "$(grep -c 'BEGIN .*PRIVATE KEY' "$tmp/all.pem")" -eq 1 ] ||
     echo "cert-convert: warning: $1 holds several private keys; wrote only the first" >&2
+  grep -q 'BEGIN CERTIFICATE' "$tmp/all.pem" || die "$1 contains no certificate"
   build_chain "$tmp/all.pem"
-  save "$tmp/key.pem" "$3"
-  save "$tmp/chain.pem" "$2"
+  save "$tmp/key.pem" "$3" "$tmp/chain.pem" "$2"
 }
 
 pem_to_pfx() {
@@ -203,8 +222,7 @@ split() {
   check_out "$2.key"
   load_pem "$1" "$1" "$2.cert"
   # Key first: with -f, $2.cert can be the bundle itself, the only file that holds the key.
-  save "$tmp/key.pem" "$2.key"
-  save "$tmp/chain.pem" "$2.cert"
+  save "$tmp/key.pem" "$2.key" "$tmp/chain.pem" "$2.cert"
 }
 
 pem_to_der() {
@@ -247,8 +265,8 @@ p7b_to_pem() {
   openssl pkcs7 -in "$1" -print_certs -out "$tmp/all.pem" 2> /dev/null ||
     openssl pkcs7 -inform DER -in "$1" -print_certs -out "$tmp/all.pem" ||
     die "$1 is not a P7B file"
-  # Keep only the PEM blocks, not the subject and issuer lines around them.
-  sed -n '/^-----BEGIN/,/^-----END/p' "$tmp/all.pem" > "$tmp/out"
+  # Keep only the certificates, not the lines around them or a revocation list.
+  sed -n '/^-----BEGIN CERTIFICATE-----/,/^-----END/p' "$tmp/all.pem" > "$tmp/out"
   [ -s "$tmp/out" ] || die "$1 contains no certificates"
   save "$tmp/out" "$2"
 }
@@ -267,9 +285,9 @@ command=${1:-}
 
 [ -z "$old_windows" ] || [ "$command" = pem-to-pfx ] || die "--old-windows only works with pem-to-pfx"
 
-new=''
+new=()
 tmp=$(mktemp -d)
-trap 'rm -rf -- "$tmp" ${new:+"$new"}' EXIT
+trap 'rm -rf -- "$tmp" ${new[@]+"${new[@]}"}' EXIT
 trap 'exit 130' HUP INT QUIT TERM
 
 case "$command:$#" in
