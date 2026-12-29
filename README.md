@@ -47,4 +47,5 @@ which is what OpenSSL 3 makes by default, with a misleading "wrong password" err
 ./cert-convert --old-windows pem-to-pfx example.com.crt example.com.key example.com.pfx
 ```
 
-Run the tests with `./test.sh`.
+Run the tests with `./test.sh`. On every change, GitHub also imports normal and `--old-windows` PFX files, made with
+OpenSSL and with the LibreSSL in macOS, into Windows Server 2022 and 2025 and uses the private keys. It has no older Windows, so `--old-windows` is untested on the versions it is for.
