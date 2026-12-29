@@ -24,6 +24,8 @@ jobs:
           openssl version | grep LibreSSL
           ./cert-convert pem-to-pfx pfx/libressl-normal.crt libressl-normal.key pfx/libressl-normal.pfx ca.crt
           ./cert-convert --old-windows pem-to-pfx pfx/libressl-old-windows.crt libressl-old-windows.key pfx/libressl-old-windows.pfx ca.crt
+      - name: Run the tests with Apple's openssl
+        run: PATH=/usr/bin:/bin:/usr/sbin:/sbin ./test.sh
       - uses: actions/upload-artifact@v7
         with:
           name: pfx
