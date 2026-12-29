@@ -7,8 +7,11 @@ usage() {
   cat <<'USAGE'
 Usage:
   cert-convert [-f] pfx-to-pem IN.pfx PREFIX                 writes PREFIX-crt.pem and PREFIX-key.pem
+  cert-convert [-f] pfx-to-cert IN.pfx PREFIX                writes PREFIX.cert and PREFIX.key
   cert-convert [-f] pem-to-pfx CERT.pem KEY.pem OUT.pfx [CHAIN.pem]
   cert-convert [-f] haproxy    CERT.pem KEY.pem OUT.pem [CHAIN.pem]
+
+  CERT, KEY and CHAIN are PEM text files; the file extension does not matter.
 
   -f  overwrite existing output files
 
@@ -98,10 +101,10 @@ load_pem() {
   build_chain "$1" ${4+"$4"}
 }
 
-pfx_to_pem() {
+split_pfx() { # IN.pfx CERT_OUT KEY_OUT
   check_in "$1"
-  check_out "$2-crt.pem"
-  check_out "$2-key.pem"
+  check_out "$2"
+  check_out "$3"
   get_password
   # Older Windows exports use RC2, which OpenSSL 3 only reads with -legacy.
   openssl pkcs12 -in "$1" -passin env:CERT_PASSWORD -nodes -out "$tmp/all.pem" 2> "$tmp/err" ||
@@ -109,8 +112,8 @@ pfx_to_pem() {
     { cat "$tmp/err" >&2; die "cannot open $1 (wrong password, or not a PFX file)"; }
   openssl pkey -in "$tmp/all.pem" -out "$tmp/key.pem" 2> /dev/null || die "$1 contains no private key"
   build_chain "$tmp/all.pem"
-  save "$tmp/chain.pem" "$2-crt.pem"
-  save "$tmp/key.pem" "$2-key.pem"
+  save "$tmp/chain.pem" "$2"
+  save "$tmp/key.pem" "$3"
 }
 
 pem_to_pfx() {
@@ -137,7 +140,8 @@ trap 'rm -rf -- "$tmp"' EXIT
 trap 'exit 130' INT TERM
 
 case "$command:$#" in
-  pfx-to-pem:2) pfx_to_pem "$@" ;;
+  pfx-to-pem:2) split_pfx "$1" "$2-crt.pem" "$2-key.pem" ;;
+  pfx-to-cert:2) split_pfx "$1" "$2.cert" "$2.key" ;;
   pem-to-pfx:[34]) pem_to_pfx "$@" ;;
   haproxy:[34]) haproxy "$@" ;;
   -h:0 | --help:0) usage ;;

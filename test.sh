@@ -44,6 +44,16 @@ same site-crt.pem want.crt "PFX round trip keeps the chain"
 same site-key.pem want.key "PFX round trip keeps the key"
 [ "$(mode site-key.pem)" = -rw------- ] || fail "key mode is $(mode site-key.pem)"
 
+"$cc" pfx-to-cert site.pfx pair
+same pair.cert want.crt "pfx-to-cert writes the chain to .cert"
+same pair.key want.key "pfx-to-cert writes the key to .key"
+[ "$(mode pair.key)" = -rw------- ] || fail ".key mode is $(mode pair.key)"
+"$cc" haproxy pair.cert pair.key pair.pem
+same pair.pem want.bundle "accepts a .cert and .key pair as input"
+rm pair.cert
+refuses "pair.key already exists" "$cc" pfx-to-cert site.pfx pair
+[ ! -e pair.cert ] || fail "wrote .cert although .key was refused"
+
 if openssl pkcs12 -export -legacy -in want.crt -inkey leaf.key -passout env:CERT_PASSWORD -out old.pfx 2> /dev/null; then
   "$cc" pfx-to-pem old.pfx old
   same old-key.pem want.key "reads an old RC2 PFX"
