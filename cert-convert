@@ -102,7 +102,8 @@ read_certs() {
   for file in "$@"; do
     grep -q -e '-----BEGIN CERTIFICATE-----' -- "$file" || die "no PEM certificate found in: $file"
   done
-  for file in "$@"; do cat -- "$file"; echo; done | awk -v dir="$tmp" '
+  # LC_ALL=C: the awk in macOS stops at bytes that are not UTF-8, as in a PFX display name with ð.
+  for file in "$@"; do cat -- "$file"; echo; done | LC_ALL=C awk -v dir="$tmp" '
     # No ^: some Windows editors put a byte order mark before the first line.
     /-----BEGIN CERTIFICATE-----/ { $0 = "-----BEGIN CERTIFICATE-----"; file = sprintf("%s/cert.%03d", dir, ++n) }
     file { print > file }
