@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Convert certificates between PEM, PFX and HAProxy bundles. Needs only openssl.
+# Convert certificates between PEM, PFX, DER, P7B and HAProxy bundles. Needs only openssl.
 set -euo pipefail
 umask 077
 
@@ -10,13 +10,18 @@ Usage:
   cert-convert [-f] pfx-to-cert IN.pfx PREFIX                writes PREFIX.cert and PREFIX.key
   cert-convert [-f] pem-to-pfx CERT.pem KEY.pem OUT.pfx [CHAIN.pem]
   cert-convert [-f] haproxy    CERT.pem KEY.pem OUT.pem [CHAIN.pem]
+  cert-convert [-f] split      BUNDLE.pem PREFIX             writes PREFIX.cert and PREFIX.key
+  cert-convert [-f] pem-to-der IN.pem OUT.der                one certificate or one key
+  cert-convert [-f] der-to-pem IN.der OUT.pem                one certificate or one key
+  cert-convert [-f] pem-to-p7b CERT.pem OUT.p7b [CHAIN.pem]  certificates only, never a key
+  cert-convert [-f] p7b-to-pem IN.p7b OUT.pem                certificates only, never a key
 
   CERT, KEY and CHAIN are PEM text files; the file extension does not matter.
 
   -f  overwrite existing output files
 
 The PFX password is read from $CERT_PASSWORD, or prompted for if that is unset.
-Private keys in PEM output are NOT encrypted. All output files get mode 600.
+Private keys in PEM and DER output are NOT encrypted. All output files get mode 600.
 USAGE
 }
 
@@ -130,6 +135,60 @@ haproxy() {
   save "$tmp/bundle.pem" "$3"
 }
 
+split() {
+  check_out "$2.key"
+  load_pem "$1" "$1" "$2.cert"
+  save "$tmp/chain.pem" "$2.cert"
+  save "$tmp/key.pem" "$2.key"
+}
+
+pem_to_der() {
+  check_in "$1"
+  check_out "$2"
+  local count
+  count=$(grep -c -e '^-----BEGIN CERTIFICATE-----' -- "$1" || true)
+  if [ "$count" -gt 0 ]; then
+    openssl x509 -in "$1" -outform DER -out "$tmp/out" || die "cannot read a certificate from $1"
+    [ "$count" -eq 1 ] || echo "cert-convert: warning: DER holds one certificate; wrote only the first of $count" >&2
+  else
+    openssl pkey -in "$1" -outform DER -out "$tmp/out" || die "no PEM certificate or private key in $1"
+  fi
+  save "$tmp/out" "$2"
+}
+
+der_to_pem() {
+  check_in "$1"
+  check_out "$2"
+  openssl x509 -inform DER -in "$1" -out "$tmp/out" 2> /dev/null ||
+    openssl pkey -inform DER -in "$1" -out "$tmp/out" ||
+    die "no DER certificate or private key in $1"
+  save "$tmp/out" "$2"
+}
+
+pem_to_p7b() {
+  local file
+  for file in "$1" ${3+"$3"}; do
+    check_in "$file"
+    # openssl would quietly write an empty P7B
+    grep -q -e '^-----BEGIN CERTIFICATE-----' -- "$file" || die "no PEM certificate found in: $file"
+  done
+  check_out "$2"
+  openssl crl2pkcs7 -nocrl -certfile "$1" ${3+-certfile "$3"} -out "$tmp/out" || die "could not create the P7B"
+  save "$tmp/out" "$2"
+}
+
+p7b_to_pem() {
+  check_in "$1"
+  check_out "$2"
+  openssl pkcs7 -in "$1" -print_certs -out "$tmp/all.pem" 2> /dev/null ||
+    openssl pkcs7 -inform DER -in "$1" -print_certs -out "$tmp/all.pem" ||
+    die "$1 is not a P7B file"
+  # Keep only the PEM blocks, not the subject and issuer lines around them.
+  sed -n '/^-----BEGIN/,/^-----END/p' "$tmp/all.pem" > "$tmp/out"
+  [ -s "$tmp/out" ] || die "$1 contains no certificates"
+  save "$tmp/out" "$2"
+}
+
 force=''
 if [ "${1:-}" = -f ]; then force=1; shift; fi
 command=${1:-}
@@ -144,6 +203,11 @@ case "$command:$#" in
   pfx-to-cert:2) split_pfx "$1" "$2.cert" "$2.key" ;;
   pem-to-pfx:[34]) pem_to_pfx "$@" ;;
   haproxy:[34]) haproxy "$@" ;;
+  split:2) split "$@" ;;
+  pem-to-der:2) pem_to_der "$@" ;;
+  der-to-pem:2) der_to_pem "$@" ;;
+  pem-to-p7b:[23]) pem_to_p7b "$@" ;;
+  p7b-to-pem:2) p7b_to_pem "$@" ;;
   -h:0 | --help:0) usage ;;
   *) usage >&2; exit 2 ;;
 esac

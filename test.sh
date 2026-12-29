@@ -54,6 +54,32 @@ rm pair.cert
 refuses "pair.key already exists" "$cc" pfx-to-cert site.pfx pair
 [ ! -e pair.cert ] || fail "wrote .cert although .key was refused"
 
+"$cc" split want.bundle parts
+same parts.cert want.crt "split writes the chain to .cert"
+same parts.key want.key "split writes the key to .key"
+
+"$cc" pem-to-der leaf.crt cert.der
+openssl x509 -in leaf.crt -outform DER | cmp - cert.der || fail "cert.der is not DER"
+"$cc" der-to-pem cert.der cert.pem
+same cert.pem leaf.crt "DER round trip keeps the certificate"
+"$cc" pem-to-der leaf.key key.der
+"$cc" der-to-pem key.der key.pem
+same key.pem want.key "DER round trip keeps the key"
+"$cc" pem-to-der want.crt first.der 2> warning
+same first.der cert.der "pem-to-der takes the first certificate"
+grep -q "first of 3" warning || fail "no warning about left out certificates"
+
+"$cc" pem-to-p7b leaf.crt certs.p7b chain.crt
+"$cc" p7b-to-pem certs.p7b certs.pem
+"$cc" haproxy certs.pem leaf.key p7b.pem
+same p7b.pem want.bundle "P7B round trip keeps every certificate"
+openssl pkcs7 -in certs.p7b -outform DER -out binary.p7b
+"$cc" p7b-to-pem binary.p7b binary.pem
+same binary.pem certs.pem "reads a binary P7B"
+"$cc" pem-to-p7b want.bundle nokey.p7b
+"$cc" p7b-to-pem nokey.p7b nokey.pem
+same nokey.pem want.crt "P7B from a bundle leaves the key out"
+
 if openssl pkcs12 -export -legacy -in want.crt -inkey leaf.key -passout env:CERT_PASSWORD -out old.pfx 2> /dev/null; then
   "$cc" pfx-to-pem old.pfx old
   same old-key.pem want.key "reads an old RC2 PFX"
@@ -74,6 +100,10 @@ same site.pem want.nochain "-f overwrites"
 
 refuses "does not match" "$cc" haproxy leaf.crt other.key bad.pem
 refuses "no PEM certificate" "$cc" haproxy leaf.key leaf.key bad.pem
+refuses "no DER certificate" "$cc" der-to-pem leaf.csr bad.pem
+refuses "no PEM certificate or private key" "$cc" pem-to-der ca.ext bad.der
+refuses "no PEM certificate" "$cc" pem-to-p7b leaf.key bad.p7b
+refuses "not a P7B" "$cc" p7b-to-pem leaf.crt bad.pem
 refuses "cannot read missing.crt" "$cc" haproxy missing.crt leaf.key bad.pem
 refuses "wrong password" env CERT_PASSWORD=nope "$cc" pfx-to-pem site.pfx bad
 refuses "no password" env -u CERT_PASSWORD "$cc" pfx-to-pem site.pfx bad

@@ -5,4 +5,7 @@
 *.key
 *.crt
 *.cert
+*.cer
+*.der
+*.p7b
 *.ca-bundle
