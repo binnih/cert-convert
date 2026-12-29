@@ -44,9 +44,19 @@ same crlf.pem want.bundle "handles CRLF and a missing final newline"
 "$cc" haproxy leaf.crt leaf.key bom.pem chain=bom.crt
 same bom.pem want.bundle "reads a chain with a byte order mark and = in its name"
 
+sed 's/^-----.*-----$/& /' chain.crt > spaces.crt # openssl ignores a space after these lines, so must we
+"$cc" haproxy leaf.crt leaf.key spaces.pem spaces.crt
+same spaces.pem want.bundle "reads a chain with a space after its BEGIN and END lines"
+
 cat old-inter.crt inter.crt root.crt > renewed.crt
 "$cc" haproxy leaf.crt leaf.key renewed.pem renewed.crt 2> /dev/null
 same renewed.pem want.bundle "picks the right one of two issuers with the same name"
+
+echo 'authorityKeyIdentifier=issuer:always' > name.ext
+openssl x509 -req -in leaf.csr -CA inter.crt -CAkey inter.key -set_serial 5 -extfile name.ext -days 2 -out name.crt 2> /dev/null
+"$cc" haproxy name.crt leaf.key name.pem chain.crt
+cat name.crt inter.crt root.crt want.key > want.name
+same name.pem want.name "finds the issuer of a certificate that has no key ID for it"
 
 "$cc" haproxy want.crt leaf.key twice.pem chain.crt 2> /dev/null
 same twice.pem want.bundle "writes the root once when both files hold it"
@@ -94,6 +104,12 @@ refuses "pair.key already exists" "$cc" pfx-to-cert site.pfx pair
 same parts.cert want.crt "split writes the chain to .cert"
 same parts.key want.key "split writes the key to .key"
 
+sed 's/^-----.*-----$/& /' want.bundle > spaces.pem
+"$cc" split spaces.pem spaces
+same spaces.cert want.crt "split keeps the key out of .cert when there is a space after the END line"
+rm parts.cert
+refuses "parts.key already exists" "$cc" split want.bundle parts
+
 "$cc" pem-to-der leaf.crt cert.der
 openssl x509 -in leaf.crt -outform DER | cmp - cert.der || fail "cert.der is not DER"
 "$cc" der-to-pem cert.der cert.pem
@@ -104,6 +120,13 @@ same key.pem want.key "DER round trip keeps the key"
 "$cc" pem-to-der want.crt first.der 2> warning
 same first.der cert.der "pem-to-der takes the first certificate"
 grep -q "first of 3" warning || fail "no warning about left out certificates"
+
+{ printf '\357\273\277'; cat want.crt; } > bom.crt
+"$cc" pem-to-der bom.crt bom.der 2> /dev/null
+same bom.der cert.der "pem-to-der reads a file with a byte order mark"
+"$cc" pem-to-p7b bom.crt bom.p7b
+"$cc" p7b-to-pem bom.p7b bom.pem2
+same bom.pem2 want.crt "pem-to-p7b reads a file with a byte order mark"
 
 "$cc" pem-to-p7b leaf.crt certs.p7b chain.crt
 "$cc" p7b-to-pem certs.p7b certs.pem
@@ -139,6 +162,10 @@ fi
 cat leaf.crt want.key > want.nochain
 same extra.pem want.nochain "works without a chain"
 
+"$cc" haproxy leaf.crt leaf.key wrong.pem old-inter.crt 2> warning
+same wrong.pem want.nochain "leaves out an issuer with the right name but another key"
+grep -q "left out 1" warning || fail "no warning about the wrong issuer"
+
 refuses "already exists" "$cc" haproxy leaf.crt leaf.key site.pem
 same site.pem want.bundle "existing file is untouched after a refusal"
 gid=$(id -G | awk '{ print $NF }') # another group of this user, if there is one
@@ -150,6 +177,31 @@ same site.pem want.nochain "-f overwrites"
 [ "$(mode site.pem)" = -r--r----- ] || fail "-f changed the mode to $(mode site.pem)"
 [ "$(ls -ln site.pem | awk '{ print $4 }')" = "$gid" ] || fail "-f changed the group"
 
+# Stand-ins that fail, as for a user who may not change the owner or the group
+mkdir no-chown no-chgrp
+printf '#!/bin/sh\nexit 1\n' | tee no-chown/chown no-chgrp/chown > no-chgrp/chgrp
+chmod +x no-chown/* no-chgrp/*
+PATH=$PWD/no-chown:$PATH "$cc" -f haproxy leaf.crt leaf.key site.pem 2> warning
+grep -q "could not keep the owner" warning || fail "no warning about the new owner"
+[ "$(mode site.pem)" = -r--r----- ] || fail "the mode is $(mode site.pem) after the owner changed"
+PATH=$PWD/no-chgrp:$PATH "$cc" -f haproxy leaf.crt leaf.key site.pem 2> warning
+grep -q "could not keep the group" warning || fail "no warning about the new group"
+[ "$(mode site.pem)" = -rw------- ] || fail "another group can read the key"
+echo "ok: warns when -f cannot keep the owner or the group"
+
+# Stand-ins for mv: one fails, one is stopped before it renames, one just after
+mkdir mv-fails mv-stopped mv-then-stopped temp
+printf '#!/bin/sh\nexit 1\n' > mv-fails/mv
+printf '#!/bin/sh\nkill -TERM $PPID\n' > mv-stopped/mv
+printf '#!/bin/sh\n/bin/mv "$@"\nkill -TERM $PPID\n' > mv-then-stopped/mv
+chmod +x mv-*/mv
+refuses "could not write bad.pem" env PATH="$PWD/mv-fails:$PATH" "$cc" haproxy leaf.crt leaf.key bad.pem
+if PATH=$PWD/mv-stopped:$PATH TMPDIR=$PWD/temp "$cc" haproxy leaf.crt leaf.key bad.pem; then fail "was not stopped"; fi
+[ -z "$(ls temp)" ] || fail "a stopped run left the key in the temporary folder"
+cp want.bundle own.cert
+if PATH=$PWD/mv-then-stopped:$PATH "$cc" -f split own.cert own; then fail "was not stopped"; fi
+same own.key want.key "a stopped split of a bundle onto itself keeps the key"
+
 ln -s site.pem link.pem
 refuses "not a plain file" "$cc" -f haproxy leaf.crt leaf.key link.pem
 mkfifo pipe.pem # stands in for a device such as /dev/null
@@ -157,6 +209,11 @@ refuses "not a plain file" "$cc" -f haproxy leaf.crt leaf.key pipe.pem
 
 openssl x509 -in inter.crt -outform DER -out chain.der
 refuses "no PEM certificate found in: chain.der" "$cc" haproxy leaf.crt leaf.key bad.pem chain.der
+{ sed 5d inter.crt; cat root.crt; } > damaged.crt
+refuses "cannot read a certificate in: leaf.crt damaged.crt" "$cc" haproxy leaf.crt leaf.key bad.pem damaged.crt
+# shellcheck disable=SC2016 # the inner bash expands $1
+refuses "passwords do not match" env -u CERT_PASSWORD bash -c \
+  'printf "one\ntwo\n" | "$1" pem-to-pfx leaf.crt leaf.key bad.pfx' - "$cc"
 refuses "password is empty" env CERT_PASSWORD= "$cc" pem-to-pfx leaf.crt leaf.key bad.pfx
 refuses "does not match" "$cc" haproxy leaf.crt other.key bad.pem
 refuses "no PEM certificate" "$cc" haproxy leaf.key leaf.key bad.pem
@@ -168,5 +225,13 @@ refuses "cannot read missing.crt" "$cc" haproxy missing.crt leaf.key bad.pem
 refuses "wrong password" env CERT_PASSWORD=nope "$cc" pfx-to-pem site.pfx bad
 refuses "no password" env -u CERT_PASSWORD "$cc" pfx-to-pem site.pfx bad
 refuses "Usage" "$cc" haproxy leaf.crt
+# Display names can hold ð and í, which openssl prints as bytes that are not UTF-8.
+name='Skírteini ð'
+case "$(openssl version)" in LibreSSL*) name=$'Sk\355rteini \360' ;; esac # it takes the name byte by byte
+openssl pkcs12 -export -in leaf.crt -inkey leaf.key -certfile chain.crt -name "$name" -passout env:CERT_PASSWORD -out named.pfx
+openssl pkcs12 -in named.pfx -nokeys -passin env:CERT_PASSWORD 2> /dev/null | LC_ALL=C grep $'Sk\355rteini \360' > /dev/null || fail "named.pfx has the wrong name"
+LC_ALL=en_US.UTF-8 "$cc" pfx-to-pem named.pfx named
+same named-crt.pem want.crt "reads a PFX with letters like ð in its display name"
+
 [ -z "$(find . -name 'bad*')" ] || fail "a failed run left output behind"
 echo "All tests passed"

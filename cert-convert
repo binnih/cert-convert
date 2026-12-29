@@ -45,9 +45,12 @@ check_out() {
 keep_access() { # OLD NEW
   local mode uid gid _
   read -r mode _ uid gid _ <<< "$(ls -ln -- "$1")"
-  if ! chown "$uid:$gid" "$2" 2> /dev/null && ! chgrp "$gid" "$2" 2> /dev/null; then
-    echo "cert-convert: warning: could not keep the group of $1, so only you can read it now" >&2
-    return
+  if ! chown "$uid:$gid" "$2" 2> /dev/null; then
+    if ! chgrp "$gid" "$2" 2> /dev/null; then
+      echo "cert-convert: warning: could not keep the group of $1, so only you can read it now" >&2
+      return
+    fi
+    echo "cert-convert: warning: could not keep the owner of $1, so it belongs to you now" >&2
   fi
   mode="u=${mode:1:3},g=${mode:4:3},o=${mode:7:3}"
   chmod "${mode//-/}" "$2"
@@ -55,10 +58,9 @@ keep_access() { # OLD NEW
 
 # Copy next to the target, then rename, so a failure never leaves half a file.
 save() {
-  local new
+  # Not local: the EXIT trap removes it.
   new=$(mktemp "$2.XXXXXX")
   if ! { cat -- "$1" > "$new" && { [ ! -e "$2" ] || keep_access "$2" "$new"; } && mv -f -- "$new" "$2"; }; then
-    rm -f -- "$new"
     die "could not write $2"
   fi
   echo "wrote $2"
@@ -91,26 +93,33 @@ get_password() { # $1: "confirm" for a new password: ask twice, and check it
 
 # Print a certificate's own key ID, or the key ID of the CA that signed it.
 key_id() { # CERT Subject|Authority
-  openssl x509 -in "$1" -noout -text | sed -n "/$2 Key Identifier/{n;s/keyid://;s/ //g;p;}"
+  openssl x509 -in "$1" -noout -text | sed -n "/$2 Key Identifier/{n;s/keyid://;s/ //g;/^[0-9A-Fa-f:]*$/p;}"
+}
+
+# Write each certificate in the given PEM files to $tmp/cert.001 and up.
+read_certs() {
+  local file cert
+  for file in "$@"; do
+    grep -q -e '-----BEGIN CERTIFICATE-----' -- "$file" || die "no PEM certificate found in: $file"
+  done
+  for file in "$@"; do cat -- "$file"; echo; done | awk -v dir="$tmp" '
+    # No ^: some Windows editors put a byte order mark before the first line.
+    /-----BEGIN CERTIFICATE-----/ { $0 = "-----BEGIN CERTIFICATE-----"; file = sprintf("%s/cert.%03d", dir, ++n) }
+    file { print > file }
+    /^-----END CERTIFICATE-----/ { close(file); file = "" }
+  '
+  for cert in "$tmp"/cert.*; do
+    # Without this, a chain would quietly end at a damaged certificate.
+    openssl x509 -in "$cert" -noout || die "cannot read a certificate in: $*"
+  done
 }
 
 # Write $tmp/chain.pem from the given cert files: the certificate that belongs to
 # $tmp/key.pem first, then each issuer in turn. Servers need that order, and PFX
 # files and CA downloads do not guarantee it.
 build_chain() {
-  local key_pub cert current='' want want_id next left file
-  for file in "$@"; do
-    grep -q -e '-----BEGIN CERTIFICATE-----' -- "$file" || die "no PEM certificate found in: $file"
-  done
-  for file in "$@"; do cat -- "$file"; echo; done | awk -v dir="$tmp" '
-    { sub(/\r$/, "") }
-    # No ^: some Windows editors put a byte order mark before the first line.
-    /-----BEGIN CERTIFICATE-----$/ { $0 = "-----BEGIN CERTIFICATE-----"; file = sprintf("%s/cert.%03d", dir, ++n) }
-    file { print > file }
-    /^-----END CERTIFICATE-----$/ { close(file); file = "" }
-  '
-  [ -e "$tmp/cert.001" ] || die "no PEM certificate found in: $*"
-
+  local key_pub cert current='' want want_id next id left
+  read_certs "$@"
   key_pub=$(openssl pkey -in "$tmp/key.pem" -pubout)
   for cert in "$tmp"/cert.*; do
     if [ "$(openssl x509 -in "$cert" -noout -pubkey)" = "$key_pub" ]; then current=$cert; break; fi
@@ -119,7 +128,8 @@ build_chain() {
 
   : > "$tmp/chain.pem"
   while [ -n "$current" ]; do
-    cat "$current" >> "$tmp/chain.pem"
+    # Not cat: only the certificate may come out, whatever else is in the file.
+    openssl x509 -in "$current" >> "$tmp/chain.pem"
     want=$(openssl x509 -in "$current" -noout -issuer_hash)
     [ "$want" != "$(openssl x509 -in "$current" -noout -subject_hash)" ] || want=none # a root ends the chain
     want_id=$(key_id "$current" Authority)
@@ -127,11 +137,11 @@ build_chain() {
     next=''
     for cert in "$tmp"/cert.*; do
       [ -e "$cert" ] || continue
-      if [ "$(openssl x509 -in "$cert" -noout -subject_hash)" = "$want" ]; then
-        next=$cert
-        # A CA that renews with a new key keeps its name, so prefer the matching key ID.
-        [ "$(key_id "$cert" Subject)" != "$want_id" ] || break
-      fi
+      [ "$(openssl x509 -in "$cert" -noout -subject_hash)" = "$want" ] || continue
+      # A CA that renews with a new key keeps its name, so another key ID means the wrong one.
+      id=$(key_id "$cert" Subject)
+      if [ "$id" = "$want_id" ]; then next=$cert; break; fi
+      [ -n "$id" ] && [ -n "$want_id" ] || next=$cert
     done
     current=$next
   done
@@ -167,8 +177,8 @@ split_pfx() { # IN.pfx CERT_OUT KEY_OUT
   [ "$(grep -c 'BEGIN .*PRIVATE KEY' "$tmp/all.pem")" -eq 1 ] ||
     echo "cert-convert: warning: $1 holds several private keys; wrote only the first" >&2
   build_chain "$tmp/all.pem"
-  save "$tmp/chain.pem" "$2"
   save "$tmp/key.pem" "$3"
+  save "$tmp/chain.pem" "$2"
 }
 
 pem_to_pfx() {
@@ -191,17 +201,19 @@ haproxy() {
 split() {
   check_out "$2.key"
   load_pem "$1" "$1" "$2.cert"
-  save "$tmp/chain.pem" "$2.cert"
+  # Key first: with -f, $2.cert can be the bundle itself, the only file that holds the key.
   save "$tmp/key.pem" "$2.key"
+  save "$tmp/chain.pem" "$2.cert"
 }
 
 pem_to_der() {
   check_in "$1"
   check_out "$2"
   local count
-  count=$(grep -c -e '^-----BEGIN CERTIFICATE-----' -- "$1" || true)
+  count=$(grep -c -e '-----BEGIN CERTIFICATE-----' -- "$1" || true)
   if [ "$count" -gt 0 ]; then
-    openssl x509 -in "$1" -outform DER -out "$tmp/out" || die "cannot read a certificate from $1"
+    read_certs "$1"
+    openssl x509 -in "$tmp/cert.001" -outform DER -out "$tmp/out"
     [ "$count" -eq 1 ] || echo "cert-convert: warning: DER holds one certificate; wrote only the first of $count" >&2
   else
     openssl pkey -in "$1" -outform DER -out "$tmp/out" || die "no PEM certificate or private key in $1"
@@ -220,13 +232,11 @@ der_to_pem() {
 
 pem_to_p7b() {
   local file
-  for file in "$1" ${3+"$3"}; do
-    check_in "$file"
-    # openssl would quietly write an empty P7B
-    grep -q -e '^-----BEGIN CERTIFICATE-----' -- "$file" || die "no PEM certificate found in: $file"
-  done
+  for file in "$1" ${3+"$3"}; do check_in "$file"; done
   check_out "$2"
-  openssl crl2pkcs7 -nocrl -certfile "$1" ${3+-certfile "$3"} -out "$tmp/out" || die "could not create the P7B"
+  read_certs "$1" ${3+"$3"}
+  cat "$tmp"/cert.* > "$tmp/all.pem"
+  openssl crl2pkcs7 -nocrl -certfile "$tmp/all.pem" -out "$tmp/out" || die "could not create the P7B"
   save "$tmp/out" "$2"
 }
 
@@ -256,8 +266,9 @@ command=${1:-}
 
 [ -z "$old_windows" ] || [ "$command" = pem-to-pfx ] || die "--old-windows only works with pem-to-pfx"
 
+new=''
 tmp=$(mktemp -d)
-trap 'rm -rf -- "$tmp"' EXIT
+trap 'rm -rf -- "$tmp" ${new:+"$new"}' EXIT
 trap 'exit 130' HUP INT QUIT TERM
 
 case "$command:$#" in
