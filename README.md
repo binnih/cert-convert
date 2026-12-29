@@ -32,8 +32,9 @@ Converts certificates between PEM, PFX, DER, P7B and HAProxy bundles. One bash s
 - It stops if the key does not belong to the certificate.
 - It puts the certificate first and its issuers after it, whatever order they came in.
   P7B and DER conversions have no key to identify the certificate, so they keep the order of the input.
-- It will not overwrite a file unless you put `-f` before the command.
+- It will not overwrite a file unless you put `-f` before the command. Even then it refuses to replace a link or a device.
 - It asks for the PFX password. For unattended use, set `CERT_PASSWORD` instead.
+- The `openssl` that comes with macOS (LibreSSL) cannot use letters like ð or é in a PFX password. Install OpenSSL for that.
 - Private keys in PEM and DER output are **not encrypted**. Every output file gets mode 600.
 
 Windows versions before Windows 11 and Server 2019 [reject AES-256 PFX files](https://learn.microsoft.com/en-us/troubleshoot/windows-server/certificates-and-public-key-infrastructure-pki/cannot-import-aes256-sha256-encrypted-pfx-certificate),
