@@ -29,11 +29,12 @@ Converts certificates between PEM, PFX, DER, P7B and HAProxy bundles. One bash s
 
 - Input certificates and keys can have any extension (`.cert`, `.crt`, `.key`, `.pem`) as long as they are PEM text.
   Convert DER and P7B files to PEM first.
-- It stops if the key does not belong to the certificate.
+- It stops if the key does not belong to the certificate, or if any certificate in the input is damaged.
 - It puts the certificate first and its issuers after it, whatever order they came in.
   P7B and DER conversions have no key to identify the certificate, so they keep the order of the input.
 - It will not overwrite a file unless you put `-f` before the command. Even then it refuses to replace a link or a device.
   The new file keeps the owner and permissions of the old one, so check that an old key file is not open to everyone.
+  Only root can keep another user as the owner. It warns when it could not.
 - It asks for the PFX password. For unattended use, set `CERT_PASSWORD` instead.
 - The `openssl` that comes with macOS (LibreSSL) cannot use letters like ð or é in a PFX password. Install OpenSSL for that.
 - Private keys in PEM and DER output are **not encrypted**. A new output file gets mode 600, so only you can read it.
