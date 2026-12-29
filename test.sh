@@ -18,12 +18,14 @@ same() { cmp "$1" "$2" || fail "$3"; echo "ok: $3"; }
 mode() { ls -l "$1" | cut -c1-10; }
 
 # root -> intermediate -> leaf
-printf 'basicConstraints=critical,CA:TRUE\n' > ca.ext
-new() { openssl req -new -newkey rsa:2048 -nodes -keyout "$1.key" -subj "/CN=$1" -out "$1.csr" 2> /dev/null; }
-new root; new inter; new leaf; new other
+printf 'basicConstraints=critical,CA:TRUE\nsubjectKeyIdentifier=hash\n' > ca.ext
+echo 'authorityKeyIdentifier=keyid' > leaf.ext
+new() { openssl req -new -newkey rsa:2048 -nodes -keyout "$1.key" -subj "/CN=${2:-$1}" -out "$1.csr" 2> /dev/null; }
+new root; new inter; new leaf; new other; new old-inter inter
 openssl x509 -req -in root.csr -signkey root.key -extfile ca.ext -days 2 -out root.crt 2> /dev/null
 openssl x509 -req -in inter.csr -CA root.crt -CAkey root.key -set_serial 2 -extfile ca.ext -days 2 -out inter.crt 2> /dev/null
-openssl x509 -req -in leaf.csr -CA inter.crt -CAkey inter.key -set_serial 3 -days 2 -out leaf.crt 2> /dev/null
+openssl x509 -req -in old-inter.csr -CA root.crt -CAkey root.key -set_serial 4 -extfile ca.ext -days 2 -out old-inter.crt 2> /dev/null
+openssl x509 -req -in leaf.csr -CA inter.crt -CAkey inter.key -set_serial 3 -extfile leaf.ext -days 2 -out leaf.crt 2> /dev/null
 openssl pkey -in leaf.key -out want.key
 cat leaf.crt inter.crt root.crt > want.crt
 cat root.crt inter.crt > chain.crt # deliberately the wrong way round
@@ -38,11 +40,36 @@ printf %s "$(sed 's/$/\r/' leaf.crt)" > crlf.crt
 "$cc" haproxy crlf.crt leaf.key crlf.pem chain.crt
 same crlf.pem want.bundle "handles CRLF and a missing final newline"
 
+{ printf '\357\273\277'; cat inter.crt root.crt; } > chain=bom.crt
+"$cc" haproxy leaf.crt leaf.key bom.pem chain=bom.crt
+same bom.pem want.bundle "reads a chain with a byte order mark and = in its name"
+
+cat old-inter.crt inter.crt root.crt > renewed.crt
+"$cc" haproxy leaf.crt leaf.key renewed.pem renewed.crt 2> /dev/null
+same renewed.pem want.bundle "picks the right one of two issuers with the same name"
+
+"$cc" haproxy want.crt leaf.key twice.pem chain.crt 2> /dev/null
+same twice.pem want.bundle "writes the root once when both files hold it"
+
 "$cc" pem-to-pfx leaf.crt leaf.key site.pfx chain.crt
 "$cc" pfx-to-pem site.pfx site
 same site-crt.pem want.crt "PFX round trip keeps the chain"
 same site-key.pem want.key "PFX round trip keeps the key"
 [ "$(mode site-key.pem)" = -rw------- ] || fail "key mode is $(mode site-key.pem)"
+
+printf 'typed \ntyped \n' | env -u CERT_PASSWORD "$cc" pem-to-pfx leaf.crt leaf.key typed.pfx chain.crt 2> /dev/null
+openssl pkcs12 -in typed.pfx -noout -passin 'pass:typed ' 2> /dev/null || fail "a typed password lost its last space"
+printf 'typed \n' | env -u CERT_PASSWORD "$cc" pfx-to-pem typed.pfx typed 2> /dev/null
+same typed-crt.pem want.crt "keeps a space at the end of a typed password"
+
+case "$(openssl version)" in
+  LibreSSL*) refuses "LibreSSL cannot use letters" env CERT_PASSWORD='lykilorð' "$cc" pem-to-pfx leaf.crt leaf.key bad.pfx ;;
+  *)
+    CERT_PASSWORD='lykilorð' "$cc" pem-to-pfx leaf.crt leaf.key accent.pfx
+    CERT_PASSWORD='lykilorð' "$cc" pfx-to-pem accent.pfx accent
+    same accent-key.pem want.key "accepts letters outside ASCII in a password"
+    ;;
+esac
 
 "$cc" --old-windows pem-to-pfx leaf.crt leaf.key compat.pfx chain.crt
 "$cc" pfx-to-pem compat.pfx compat
@@ -96,7 +123,19 @@ else
   echo "skip: this openssl cannot create an old RC2 PFX"
 fi
 
-"$cc" haproxy leaf.crt leaf.key extra.pem other.key 2> /dev/null
+# Only Java's keytool can put two keys in one PFX.
+openssl req -x509 -new -key other.key -subj /CN=other -days 2 -out other.crt 2> /dev/null
+openssl pkcs12 -export -in other.crt -inkey other.key -name other -passout env:CERT_PASSWORD -out two.pfx
+if keytool -importkeystore -noprompt -srckeystore site.pfx -srcstoretype PKCS12 -srcstorepass "$CERT_PASSWORD" \
+  -destkeystore two.pfx -deststoretype PKCS12 -deststorepass "$CERT_PASSWORD" > /dev/null 2>&1; then
+  "$cc" pfx-to-pem two.pfx two 2> warning
+  grep -q "several private keys" warning || fail "no warning about the second key"
+  echo "ok: warns when a PFX holds several keys"
+else
+  echo "skip: no keytool to make a PFX with two keys"
+fi
+
+"$cc" haproxy leaf.crt leaf.key extra.pem
 cat leaf.crt want.key > want.nochain
 same extra.pem want.nochain "works without a chain"
 
@@ -107,6 +146,14 @@ chmod 644 site.pem
 same site.pem want.nochain "-f overwrites"
 [ "$(mode site.pem)" = -rw------- ] || fail "-f kept mode $(mode site.pem)"
 
+ln -s site.pem link.pem
+refuses "not a plain file" "$cc" -f haproxy leaf.crt leaf.key link.pem
+mkfifo pipe.pem # stands in for a device such as /dev/null
+refuses "not a plain file" "$cc" -f haproxy leaf.crt leaf.key pipe.pem
+
+openssl x509 -in inter.crt -outform DER -out chain.der
+refuses "no PEM certificate found in: chain.der" "$cc" haproxy leaf.crt leaf.key bad.pem chain.der
+refuses "password is empty" env CERT_PASSWORD= "$cc" pem-to-pfx leaf.crt leaf.key bad.pfx
 refuses "does not match" "$cc" haproxy leaf.crt other.key bad.pem
 refuses "no PEM certificate" "$cc" haproxy leaf.key leaf.key bad.pem
 refuses "no DER certificate" "$cc" der-to-pem leaf.csr bad.pem
