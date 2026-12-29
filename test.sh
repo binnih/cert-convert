@@ -52,11 +52,29 @@ cat old-inter.crt inter.crt root.crt > renewed.crt
 "$cc" haproxy leaf.crt leaf.key renewed.pem renewed.crt 2> /dev/null
 same renewed.pem want.bundle "picks the right one of two issuers with the same name"
 
+# The same CA certificate, but expired. Only "openssl ca" can set past dates in every version.
+printf '%s\n' '[ca]' default_ca=d '[d]' database=index new_certs_dir=. serial=serial crlnumber=serial \
+  default_md=sha256 default_crl_days=2 policy=p '[p]' commonName=supplied > ca.cnf
+touch index; echo 10 > serial
+openssl ca -config ca.cnf -batch -notext -in inter.csr -cert root.crt -keyfile root.key -extfile ca.ext \
+  -startdate 200101000000Z -enddate 200201000000Z -out expired.crt 2> /dev/null
+cat expired.crt chain.crt > expired-first.crt
+cat chain.crt expired.crt > expired-last.crt
+for order in first last; do
+  "$cc" haproxy leaf.crt leaf.key "expired-$order.pem" "expired-$order.crt" 2> /dev/null
+  same "expired-$order.pem" want.bundle "leaves out an expired issuer that comes $order"
+done
+
 echo 'authorityKeyIdentifier=issuer:always' > name.ext
 openssl x509 -req -in leaf.csr -CA inter.crt -CAkey inter.key -set_serial 5 -extfile name.ext -days 2 -out name.crt 2> /dev/null
 "$cc" haproxy name.crt leaf.key name.pem chain.crt
 cat name.crt inter.crt root.crt want.key > want.name
 same name.pem want.name "finds the issuer of a certificate that has no key ID for it"
+"$cc" -f haproxy name.crt leaf.key name.pem expired-last.crt 2> /dev/null
+same name.pem want.name "leaves out an expired issuer without a key ID to go by"
+"$cc" haproxy leaf.crt leaf.key only-expired.pem expired.crt
+cat leaf.crt expired.crt want.key > want.expired
+same only-expired.pem want.expired "keeps an expired issuer if there is no other"
 
 "$cc" haproxy want.crt leaf.key twice.pem chain.crt 2> /dev/null
 same twice.pem want.bundle "writes the root once when both files hold it"
@@ -138,6 +156,12 @@ same binary.pem certs.pem "reads a binary P7B"
 "$cc" pem-to-p7b want.bundle nokey.p7b
 "$cc" p7b-to-pem nokey.p7b nokey.pem
 same nokey.pem want.crt "P7B from a bundle leaves the key out"
+openssl ca -config ca.cnf -gencrl -cert root.crt -keyfile root.key -out crl.pem 2> /dev/null
+openssl crl2pkcs7 -in crl.pem -certfile want.crt -out crl.p7b
+"$cc" p7b-to-pem crl.p7b crl.crt
+same crl.crt want.crt "leaves a revocation list in a P7B out"
+openssl crl2pkcs7 -in crl.pem -out only-crl.p7b
+refuses "only-crl.p7b contains no certificates" "$cc" p7b-to-pem only-crl.p7b bad.pem
 
 if openssl pkcs12 -export -legacy -in want.crt -inkey leaf.key -passout env:CERT_PASSWORD -out old.pfx 2> /dev/null; then
   "$cc" pfx-to-pem old.pfx old
@@ -189,6 +213,30 @@ grep -q "could not keep the group" warning || fail "no warning about the new gro
 [ "$(mode site.pem)" = -rw------- ] || fail "another group can read the key"
 echo "ok: warns when -f cannot keep the owner or the group"
 
+if setfacl -m u:99:r site.pem 2> /dev/null; then
+  getfacl -c site.pem > want.acl
+  "$cc" -f haproxy leaf.crt leaf.key site.pem
+  getfacl -c site.pem | cmp - want.acl || fail "-f changed the access rules"
+  mkdir no-acl
+  printf '#!/bin/sh\nexit 1\n' > no-acl/setfacl
+  chmod +x no-acl/setfacl
+  PATH=$PWD/no-acl:$PATH "$cc" -f haproxy leaf.crt leaf.key site.pem 2> warning
+  grep -q "could not keep the access rules" warning || fail "no warning about the access rules"
+  [ "$(mode site.pem)" = -rw------- ] || fail "the group got the rights of the access rules"
+  echo "ok: -f keeps access rules, or else makes the file private"
+else
+  echo "skip: no setfacl to give a file access rules"
+fi
+
+# Stand-in for a disk that is full once the key is written
+mkdir disk-full
+printf '#!/bin/sh\ncase $2 in */chain.pem) exit 1 ;; esac\nexec /bin/cat "$@"\n' > disk-full/cat
+chmod +x disk-full/cat
+echo old | tee pair-old.key > pair-old.cert
+refuses "could not write pair-old.cert" env PATH="$PWD/disk-full:$PATH" "$cc" -f split want.bundle pair-old
+same pair-old.key pair-old.cert "a failed split keeps the old key with the old certificate"
+[ "$(ls pair-old.*)" = "$(printf 'pair-old.cert\npair-old.key')" ] || fail "a failed split left a copy of the key"
+
 # Stand-ins for mv: one fails, one is stopped before it renames, one just after
 mkdir mv-fails mv-stopped mv-then-stopped temp
 printf '#!/bin/sh\nexit 1\n' > mv-fails/mv
@@ -222,6 +270,14 @@ refuses "no PEM certificate or private key" "$cc" pem-to-der ca.ext bad.der
 refuses "no PEM certificate" "$cc" pem-to-p7b leaf.key bad.p7b
 refuses "not a P7B" "$cc" p7b-to-pem leaf.crt bad.pem
 refuses "cannot read missing.crt" "$cc" haproxy missing.crt leaf.key bad.pem
+openssl pkcs12 -export -nocerts -inkey leaf.key -passout env:CERT_PASSWORD -out only-key.pfx 2> /dev/null
+refuses "only-key.pfx contains no certificate" "$cc" pfx-to-pem only-key.pfx bad
+echo mine | tee mine.pem mine.cert > mine-crt.pem
+for run in "pfx-to-pem site.pfx mine" "pfx-to-cert site.pfx mine" "split want.bundle mine" "pem-to-der leaf.crt mine.pem" \
+  "der-to-pem cert.der mine.pem" "pem-to-p7b leaf.crt mine.pem" "p7b-to-pem certs.p7b mine.pem"; do
+  # shellcheck disable=SC2086 # $run is several arguments
+  refuses "already exists" "$cc" $run
+done
 refuses "wrong password" env CERT_PASSWORD=nope "$cc" pfx-to-pem site.pfx bad
 refuses "no password" env -u CERT_PASSWORD "$cc" pfx-to-pem site.pfx bad
 refuses "Usage" "$cc" haproxy leaf.crt
