@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# Convert certificates between PEM, PFX and HAProxy bundles. Needs only openssl.
+set -euo pipefail
+umask 077
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  cert-convert [-f] pfx-to-pem IN.pfx PREFIX                 writes PREFIX-crt.pem and PREFIX-key.pem
+  cert-convert [-f] pem-to-pfx CERT.pem KEY.pem OUT.pfx [CHAIN.pem]
+  cert-convert [-f] haproxy    CERT.pem KEY.pem OUT.pem [CHAIN.pem]
+
+  -f  overwrite existing output files
+
+The PFX password is read from $CERT_PASSWORD, or prompted for if that is unset.
+Private keys in PEM output are NOT encrypted. All output files get mode 600.
+USAGE
+}
+
+die() { echo "cert-convert: $*" >&2; exit 1; }
+
+check_in() { [ -r "$1" ] || die "cannot read $1"; }
+
+check_out() {
+  [ ! -d "$1" ] || die "$1 is a directory"
+  [ -d "$(dirname -- "$1")" ] || die "no such directory: $(dirname -- "$1")"
+  [ -n "$force" ] || [ ! -e "$1" ] || die "$1 already exists (use -f to overwrite)"
+}
+
+# Copy next to the target, then rename, so a failure never leaves half a file.
+save() {
+  local new
+  new=$(mktemp "$2.XXXXXX")
+  if ! { cat -- "$1" > "$new" && mv -f -- "$new" "$2"; }; then
+    rm -f -- "$new"
+    die "could not write $2"
+  fi
+  echo "wrote $2"
+}
+
+get_password() { # $1: "confirm" to ask twice
+  if [ -z "${CERT_PASSWORD+set}" ]; then
+    local again
+    read -rsp "PFX password: " CERT_PASSWORD || die "no password: set CERT_PASSWORD or run in a terminal"
+    echo >&2
+    if [ "${1:-}" = confirm ]; then
+      read -rsp "Repeat password: " again || die "no password given"
+      echo >&2
+      [ "$CERT_PASSWORD" = "$again" ] || die "passwords do not match"
+    fi
+  fi
+  export CERT_PASSWORD
+}
+
+# Write $tmp/chain.pem from the given cert files: the certificate that belongs to
+# $tmp/key.pem first, then each issuer in turn. Servers need that order, and PFX
+# files and CA downloads do not guarantee it.
+build_chain() {
+  local key_pub cert current='' want next left
+  awk -v dir="$tmp" '
+    { sub(/\r$/, "") }
+    /^-----BEGIN CERTIFICATE-----$/ { file = sprintf("%s/cert.%03d", dir, ++n) }
+    file { print > file }
+    /^-----END CERTIFICATE-----$/ { close(file); file = "" }
+  ' "$@"
+  [ -e "$tmp/cert.001" ] || die "no PEM certificate found in: $*"
+
+  key_pub=$(openssl pkey -in "$tmp/key.pem" -pubout)
+  for cert in "$tmp"/cert.*; do
+    if [ "$(openssl x509 -in "$cert" -noout -pubkey)" = "$key_pub" ]; then current=$cert; break; fi
+  done
+  [ -n "$current" ] || die "the private key does not match any of the certificates"
+
+  : > "$tmp/chain.pem"
+  while [ -n "$current" ]; do
+    cat "$current" >> "$tmp/chain.pem"
+    want=$(openssl x509 -in "$current" -noout -issuer_hash)
+    rm "$current"
+    next=''
+    for cert in "$tmp"/cert.*; do
+      [ -e "$cert" ] || continue
+      if [ "$(openssl x509 -in "$cert" -noout -subject_hash)" = "$want" ]; then next=$cert; break; fi
+    done
+    current=$next
+  done
+
+  left=$(find "$tmp" -name 'cert.*' | wc -l)
+  [ "$left" -eq 0 ] || echo "cert-convert: warning: left out $((left)) certificate(s) that are not part of the chain" >&2
+}
+
+# Reads CERT KEY OUT [CHAIN] into $tmp/key.pem and $tmp/chain.pem
+load_pem() {
+  local file
+  for file in "$1" "$2" ${4+"$4"}; do check_in "$file"; done
+  check_out "$3"
+  # openssl itself asks for the passphrase if the key is encrypted
+  openssl pkey -in "$2" -out "$tmp/key.pem" || die "cannot read a private key from $2"
+  build_chain "$1" ${4+"$4"}
+}
+
+pfx_to_pem() {
+  check_in "$1"
+  check_out "$2-crt.pem"
+  check_out "$2-key.pem"
+  get_password
+  # Older Windows exports use RC2, which OpenSSL 3 only reads with -legacy.
+  openssl pkcs12 -in "$1" -passin env:CERT_PASSWORD -nodes -out "$tmp/all.pem" 2> "$tmp/err" ||
+    openssl pkcs12 -legacy -in "$1" -passin env:CERT_PASSWORD -nodes -out "$tmp/all.pem" 2> /dev/null ||
+    { cat "$tmp/err" >&2; die "cannot open $1 (wrong password, or not a PFX file)"; }
+  openssl pkey -in "$tmp/all.pem" -out "$tmp/key.pem" 2> /dev/null || die "$1 contains no private key"
+  build_chain "$tmp/all.pem"
+  save "$tmp/chain.pem" "$2-crt.pem"
+  save "$tmp/key.pem" "$2-key.pem"
+}
+
+pem_to_pfx() {
+  load_pem "$@"
+  get_password confirm
+  openssl pkcs12 -export -in "$tmp/chain.pem" -inkey "$tmp/key.pem" \
+    -passout env:CERT_PASSWORD -out "$tmp/out.pfx" || die "could not create the PFX"
+  save "$tmp/out.pfx" "$3"
+}
+
+haproxy() {
+  load_pem "$@"
+  cat "$tmp/chain.pem" "$tmp/key.pem" > "$tmp/bundle.pem"
+  save "$tmp/bundle.pem" "$3"
+}
+
+force=''
+if [ "${1:-}" = -f ]; then force=1; shift; fi
+command=${1:-}
+[ $# -eq 0 ] || shift
+
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+trap 'exit 130' INT TERM
+
+case "$command:$#" in
+  pfx-to-pem:2) pfx_to_pem "$@" ;;
+  pem-to-pfx:[34]) pem_to_pfx "$@" ;;
+  haproxy:[34]) haproxy "$@" ;;
+  -h:0 | --help:0) usage ;;
+  *) usage >&2; exit 2 ;;
+esac
