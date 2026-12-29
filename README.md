@@ -36,7 +36,12 @@ Converts certificates between PEM, PFX, DER, P7B and HAProxy bundles. One bash s
 - It asks for the PFX password. For unattended use, set `CERT_PASSWORD` instead.
 - Private keys in PEM and DER output are **not encrypted**. Every output file gets mode 600.
 
-PFX files use your `openssl` version's default encryption. OpenSSL 3 uses AES-256,
-which Windows versions before Server 2019 may refuse to import.
+Windows versions before Windows 11 and Server 2019 [reject AES-256 PFX files](https://learn.microsoft.com/en-us/troubleshoot/windows-server/certificates-and-public-key-infrastructure-pki/cannot-import-aes256-sha256-encrypted-pfx-certificate),
+which is what OpenSSL 3 makes by default, with a misleading "wrong password" error. For those, put
+`--old-windows` before the command. It uses weaker encryption, so leave it off otherwise:
+
+```bash
+./cert-convert --old-windows pem-to-pfx example.com.crt example.com.key example.com.pfx
+```
 
 Run the tests with `./test.sh`.

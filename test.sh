@@ -44,6 +44,15 @@ same site-crt.pem want.crt "PFX round trip keeps the chain"
 same site-key.pem want.key "PFX round trip keeps the key"
 [ "$(mode site-key.pem)" = -rw------- ] || fail "key mode is $(mode site-key.pem)"
 
+"$cc" --old-windows pem-to-pfx leaf.crt leaf.key compat.pfx chain.crt
+"$cc" pfx-to-pem compat.pfx compat
+same compat-crt.pem want.crt "--old-windows round trip keeps the chain"
+same compat-key.pem want.key "--old-windows round trip keeps the key"
+openssl pkcs12 -in compat.pfx -info -noout -passin env:CERT_PASSWORD 2> info
+[ "$(grep -c 'pbeWithSHA1And3-KeyTripleDES-CBC' info)" -eq 2 ] || fail "--old-windows did not use 3DES: $(cat info)"
+openssl asn1parse -inform DER -in compat.pfx | tail -5 | grep ':sha1$' > /dev/null || fail "--old-windows did not use a SHA-1 MAC"
+refuses "only works with pem-to-pfx" "$cc" --old-windows pfx-to-pem site.pfx bad
+
 "$cc" pfx-to-cert site.pfx pair
 same pair.cert want.crt "pfx-to-cert writes the chain to .cert"
 same pair.key want.key "pfx-to-cert writes the key to .key"

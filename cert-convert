@@ -8,7 +8,7 @@ usage() {
 Usage:
   cert-convert [-f] pfx-to-pem IN.pfx PREFIX                 writes PREFIX-crt.pem and PREFIX-key.pem
   cert-convert [-f] pfx-to-cert IN.pfx PREFIX                writes PREFIX.cert and PREFIX.key
-  cert-convert [-f] pem-to-pfx CERT.pem KEY.pem OUT.pfx [CHAIN.pem]
+  cert-convert [-f] [--old-windows] pem-to-pfx CERT.pem KEY.pem OUT.pfx [CHAIN.pem]
   cert-convert [-f] haproxy    CERT.pem KEY.pem OUT.pem [CHAIN.pem]
   cert-convert [-f] split      BUNDLE.pem PREFIX             writes PREFIX.cert and PREFIX.key
   cert-convert [-f] pem-to-der IN.pem OUT.der                one certificate or one key
@@ -18,7 +18,9 @@ Usage:
 
   CERT, KEY and CHAIN are PEM text files; the file extension does not matter.
 
-  -f  overwrite existing output files
+  -f             overwrite existing output files
+  --old-windows  make a PFX for Windows older than 11 or Server 2019. It uses
+                 weaker encryption (3DES), so use it only when the import fails.
 
 The PFX password is read from $CERT_PASSWORD, or prompted for if that is unset.
 Private keys in PEM and DER output are NOT encrypted. All output files get mode 600.
@@ -124,7 +126,10 @@ split_pfx() { # IN.pfx CERT_OUT KEY_OUT
 pem_to_pfx() {
   load_pem "$@"
   get_password confirm
-  openssl pkcs12 -export -in "$tmp/chain.pem" -inkey "$tmp/key.pem" \
+  local compat=''
+  [ -z "$old_windows" ] || compat='-certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1'
+  # shellcheck disable=SC2086 # $compat is several options
+  openssl pkcs12 -export -in "$tmp/chain.pem" -inkey "$tmp/key.pem" $compat \
     -passout env:CERT_PASSWORD -out "$tmp/out.pfx" || die "could not create the PFX"
   save "$tmp/out.pfx" "$3"
 }
@@ -189,10 +194,19 @@ p7b_to_pem() {
   save "$tmp/out" "$2"
 }
 
-force=''
-if [ "${1:-}" = -f ]; then force=1; shift; fi
+force='' old_windows=''
+while :; do
+  case "${1:-}" in
+    -f) force=1 ;;
+    --old-windows) old_windows=1 ;;
+    *) break ;;
+  esac
+  shift
+done
 command=${1:-}
 [ $# -eq 0 ] || shift
+
+[ -z "$old_windows" ] || [ "$command" = pem-to-pfx ] || die "--old-windows only works with pem-to-pfx"
 
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
