@@ -1,0 +1,50 @@
+name: Windows import
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  import:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      CERT_PASSWORD: 'p@ss "w0rd" $x' # for throwaway certificates only
+    steps:
+      - uses: actions/checkout@v7
+      - name: Make a normal and an --old-windows PFX
+        shell: bash
+        env:
+          MSYS2_ARG_CONV_EXCL: /CN= # or Git Bash turns the subject into a file path
+        run: |
+          openssl version
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -subj /CN=ca -days 2 -out ca.crt
+          for name in normal old-windows; do
+            openssl req -x509 -newkey rsa:2048 -nodes -keyout $name.key -subj /CN=$name -days 2 -CA ca.crt -CAkey ca.key -out $name.crt
+          done
+          ./cert-convert pem-to-pfx normal.crt normal.key normal.pfx ca.crt
+          ./cert-convert --old-windows pem-to-pfx old-windows.crt old-windows.key old-windows.pfx ca.crt
+      - name: Import both and use their private keys
+        shell: powershell
+        run: |
+          $password = ConvertTo-SecureString $env:CERT_PASSWORD -AsPlainText -Force
+          $rsaOf = [Security.Cryptography.X509Certificates.RSACertificateExtensions]
+          $padding = [Security.Cryptography.RSASignaturePadding]::Pkcs1
+          $data = [byte[]](1..32)
+          foreach ($name in 'normal', 'old-windows') {
+            Import-PfxCertificate "$name.pfx" -CertStoreLocation Cert:\LocalMachine\My -Password $password | Out-Null
+            $cert = Get-Item "Cert:\LocalMachine\My\$((Get-PfxCertificate "$name.crt").Thumbprint)" -ErrorAction SilentlyContinue
+            # Windows puts a certificate without a key in another store, so $cert can be empty.
+            if (-not $cert.HasPrivateKey) { throw "${name}.pfx: the private key did not come along" }
+            # Signing proves that the key works and belongs to this certificate.
+            $signature = $rsaOf::GetRSAPrivateKey($cert).SignData($data, 'SHA256', $padding)
+            if (-not $rsaOf::GetRSAPublicKey($cert).VerifyData($data, $signature, 'SHA256', $padding)) {
+              throw "${name}.pfx: the private key does not belong to the certificate"
+            }
+            "ok: ${name}.pfx imports with its private key"
+          }
