@@ -18,12 +18,12 @@ Usage:
 
   CERT, KEY and CHAIN are PEM text files; the file extension does not matter.
 
-  -f             overwrite existing output files
+  -f             overwrite existing output files, but keep their owner and permissions
   --old-windows  make a PFX for Windows older than 11 or Server 2019. It uses
                  weaker encryption (3DES), so use it only when the import fails.
 
 The PFX password is read from $CERT_PASSWORD, or prompted for if that is unset.
-Private keys in PEM and DER output are NOT encrypted. All output files get mode 600.
+Private keys in PEM and DER output are NOT encrypted. New output files get mode 600.
 USAGE
 }
 
@@ -40,11 +40,24 @@ check_out() {
   [ -n "$force" ] || [ ! -e "$1" ] || die "$1 already exists (use -f to overwrite)"
 }
 
+# Give NEW the owner and permissions of OLD, so a HAProxy that is not root can still
+# read a renewed file. Without the same group, stay private: another group could read the key.
+keep_access() { # OLD NEW
+  local mode uid gid _
+  read -r mode _ uid gid _ <<< "$(ls -ln -- "$1")"
+  if ! chown "$uid:$gid" "$2" 2> /dev/null && ! chgrp "$gid" "$2" 2> /dev/null; then
+    echo "cert-convert: warning: could not keep the group of $1, so only you can read it now" >&2
+    return
+  fi
+  mode="u=${mode:1:3},g=${mode:4:3},o=${mode:7:3}"
+  chmod "${mode//-/}" "$2"
+}
+
 # Copy next to the target, then rename, so a failure never leaves half a file.
 save() {
   local new
   new=$(mktemp "$2.XXXXXX")
-  if ! { cat -- "$1" > "$new" && mv -f -- "$new" "$2"; }; then
+  if ! { cat -- "$1" > "$new" && { [ ! -e "$2" ] || keep_access "$2" "$new"; } && mv -f -- "$new" "$2"; }; then
     rm -f -- "$new"
     die "could not write $2"
   fi

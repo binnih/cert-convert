@@ -141,10 +141,14 @@ same extra.pem want.nochain "works without a chain"
 
 refuses "already exists" "$cc" haproxy leaf.crt leaf.key site.pem
 same site.pem want.bundle "existing file is untouched after a refusal"
-chmod 644 site.pem
+gid=$(id -G | awk '{ print $NF }') # another group of this user, if there is one
+[ "$(id -u)" -ne 0 ] || gid=99
+chgrp "$gid" site.pem
+chmod 440 site.pem
 "$cc" -f haproxy leaf.crt leaf.key site.pem
 same site.pem want.nochain "-f overwrites"
-[ "$(mode site.pem)" = -rw------- ] || fail "-f kept mode $(mode site.pem)"
+[ "$(mode site.pem)" = -r--r----- ] || fail "-f changed the mode to $(mode site.pem)"
+[ "$(ls -ln site.pem | awk '{ print $4 }')" = "$gid" ] || fail "-f changed the group"
 
 ln -s site.pem link.pem
 refuses "not a plain file" "$cc" -f haproxy leaf.crt leaf.key link.pem
