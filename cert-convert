@@ -125,6 +125,13 @@ key_id() { # CERT Subject|Authority
   openssl x509 -in "$1" -noout -text | sed -n "/$2 Key Identifier/{n;s/keyid://;s/ //g;/^[0-9A-Fa-f:]*$/p;}"
 }
 
+# Whether ISSUER's key made the signature on CERT. Only that: ISSUER may be expired, or not be a root.
+signed_by() { # CERT ISSUER
+  # LibreSSL has no -partial_chain, but checks the signature without it.
+  # shortcut: does not notice a wrong ISSUER if CERT names its issuer by serial number only. CAs use key IDs.
+  [[ $({ openssl verify -partial_chain -CAfile "$2" "$1" || openssl verify -CAfile "$2" "$1"; } 2>&1) != *'signature failure'* ]]
+}
+
 # Print text that sorts the best certificate last: 1 if it is valid now, else 0, then EXTRA,
 # then the date to go by and the end date, like 2027010800:36:19.
 rank() { # CERT notBefore|notAfter [EXTRA]
@@ -134,21 +141,20 @@ rank() { # CERT notBefore|notAfter [EXTRA]
       END { printf "%d%s%s%s", (date["notBefore"] <= now && now <= date["notAfter"]), extra, date[by], date["notAfter"] }'
 }
 
-# Write each certificate in the given PEM files to $tmp/cert.001 and up.
+# Write each certificate in the first PEM file to $tmp/cert.1.001 and up, in the second to $tmp/cert.2.001 and up.
 read_certs() {
-  local file cert
-  # LC_ALL=C: the awk in macOS stops at bytes that are not UTF-8, as in a PFX display name with ð.
+  local file cert i=0
   for file in "$@"; do
-    cat -- "$file" > "$tmp/in" # a pipe can be read only once
-    grep -q -e '-----BEGIN CERTIFICATE-----' "$tmp/in" || die "no PEM certificate found in: $file"
-    cat "$tmp/in"
-    echo
-  done | LC_ALL=C awk -v dir="$tmp" '
-    # No ^: some Windows editors put a byte order mark before the first line.
-    /-----BEGIN CERTIFICATE-----/ { $0 = "-----BEGIN CERTIFICATE-----"; file = sprintf("%s/cert.%03d", dir, ++n) }
-    file { print > file }
-    /^-----END CERTIFICATE-----/ { close(file); file = "" }
-  '
+    i=$((i + 1))
+    # LC_ALL=C: the awk in macOS stops at bytes that are not UTF-8, as in a PFX display name with ð.
+    LC_ALL=C awk -v name="$tmp/cert.$i" '
+      # No ^: some Windows editors put a byte order mark before the first line.
+      /-----BEGIN CERTIFICATE-----/ { $0 = "-----BEGIN CERTIFICATE-----"; file = sprintf("%s.%03d", name, ++n) }
+      file { print > file }
+      /^-----END CERTIFICATE-----/ { close(file); file = "" }
+    ' < "$file"
+    [ -e "$tmp/cert.$i.001" ] || die "no PEM certificate found in: $file"
+  done
   for cert in "$tmp"/cert.*; do
     # Without this, a chain would quietly end at a damaged certificate.
     openssl x509 -in "$cert" -noout || die "cannot read a certificate in: $*"
@@ -159,10 +165,12 @@ read_certs() {
 # $tmp/key.pem first, then each issuer in turn. Servers need that order, and PFX
 # files and CA downloads do not guarantee it.
 build_chain() {
-  local key_pub cert current='' rank last='' want want_id next id fits left
+  local key_pub cert current='' rank last='' want want_id next id cross left
   read_certs "$@"
   key_pub=$(openssl pkey -in "$tmp/key.pem" -pubout)
   for cert in "$tmp"/cert.*; do
+    # CHAIN can hold another certificate for this key, so look there only if CERT has none.
+    [[ -z $current || $cert = "$tmp"/cert.1.* ]] || break
     [ "$(openssl x509 -in "$cert" -noout -pubkey)" = "$key_pub" ] || continue
     # A renewal can keep the key, so take the newest certificate. Not the one that ends last:
     # CAs make them ever shorter, so a new one can end before the old one.
@@ -180,20 +188,24 @@ build_chain() {
     want=$(openssl x509 -in "$current" -noout -issuer_hash)
     [ "$want" != "$(openssl x509 -in "$current" -noout -subject_hash)" ] || want=none # a root ends the chain
     want_id=$(key_id "$current" Authority)
-    rm "$current"
     next='' last=''
     for cert in "$tmp"/cert.*; do
-      [ -e "$cert" ] || continue
       [ "$(openssl x509 -in "$cert" -noout -subject_hash)" = "$want" ] || continue
       # A CA that renews with a new key keeps its name, so another key ID means the wrong one.
       id=$(key_id "$cert" Subject)
-      [ "$id" = "$want_id" ] || [ -z "$id" ] || [ -z "$want_id" ] || continue
-      # It can also renew with the same key. Both fit then, so take the one that ends last.
-      [ "$id" = "$want_id" ] && fits=1 || fits=0
-      rank=$(rank "$cert" notAfter "$fits")
+      if [ -n "$id" ] && [ -n "$want_id" ]; then
+        [ "$id" = "$want_id" ] || continue
+      else
+        signed_by "$current" "$cert" || continue
+      fi
+      # It can also renew with the same key. Both fit then, so take the one that ends last. But a root that
+      # an older root vouches for goes before the same root on its own, which fewer programs trust.
+      [ "$(openssl x509 -in "$cert" -noout -issuer_hash)" != "$want" ] && cross=1 || cross=0
+      rank=$(rank "$cert" notAfter "$cross")
       [[ $rank > $last ]] || continue
       next=$cert last=$rank
     done
+    rm "$current"
     current=$next
   done
 
@@ -264,7 +276,7 @@ pem_to_der() {
   count=$(grep -c -e '-----BEGIN CERTIFICATE-----' -- "$1" || true)
   if [ "$count" -gt 0 ]; then
     read_certs "$1"
-    openssl x509 -in "$tmp/cert.001" -outform DER -out "$tmp/out"
+    openssl x509 -in "$tmp/cert.1.001" -outform DER -out "$tmp/out"
     [ "$count" -eq 1 ] || echo "cert-convert: warning: DER holds one certificate; wrote only the first of $count" >&2
   else
     openssl pkey -in "$1" -outform DER -out "$tmp/out" || die "no PEM certificate or private key in $1"

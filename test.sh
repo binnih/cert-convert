@@ -90,6 +90,45 @@ for order in "inter inter-long" "inter-long inter"; do
   same long.pem want.long "takes the issuer that ends last from: $order"
 done
 
+# CHAIN can hold a certificate for the same key that would win, had it been in CERT.
+cat leaf-older.crt leaf-tie.crt > cert-both.crt
+cat leaf-best.crt chain.crt > chain-best.crt
+for want in "leaf-older leaf-older" "leaf-expired leaf-expired" "leaf-future leaf-future" "cert-both leaf-tie"; do
+  cat "${want#* }.crt" inter.crt root.crt want.key > want.named
+  "$cc" -f haproxy "${want% *}.crt" leaf.key named.pem chain-best.crt 2> /dev/null
+  same named.pem want.named "takes the certificate from ${want% *}.crt, not another one from the chain file"
+done
+"$cc" haproxy chain.crt leaf.key swapped.pem leaf.crt
+same swapped.pem want.bundle "finds the certificate in the chain file if it is only there"
+
+# The same root twice: on its own, and signed by an older root (cross-signed)
+new old-root
+openssl x509 -req -in old-root.csr -signkey old-root.key -extfile ca.ext -days 2 -out old-root.crt 2> /dev/null
+sign root root ca.ext 200101 491001 root-long.crt
+sign root old-root ca.ext 200101 490930 cross.crt
+sign root old-root ca.ext 200101 200201 cross-expired.crt
+cat leaf.crt inter.crt cross.crt old-root.crt want.key > want.cross
+cat leaf.crt inter.crt cross.crt want.key > want.cross-only
+cat leaf.crt inter.crt root-long.crt want.key > want.cross-expired
+for order in "cross root-long" "root-long cross"; do
+  cat inter.crt "${order% *}.crt" "${order#* }.crt" > roots.crt
+  "$cc" -f haproxy leaf.crt leaf.key cross.pem <(cat roots.crt old-root.crt) 2> /dev/null
+  same cross.pem want.cross "takes the root that an older root signed from: $order"
+  "$cc" -f haproxy leaf.crt leaf.key cross.pem roots.crt 2> /dev/null
+  same cross.pem want.cross-only "does so without the older root from: $order"
+done
+cat inter.crt cross-expired.crt root-long.crt old-root.crt > roots.crt
+"$cc" -f haproxy leaf.crt leaf.key cross.pem roots.crt 2> /dev/null
+same cross.pem want.cross-expired "takes the root on its own if the older root's signature expired"
+
+# No key ID to go by, and a CA that kept its name but not its key. Some versions add a key ID unless there is one.
+echo '2.5.29.35=DER:3000' > no-id.ext
+sign leaf inter no-id.ext 200101 491001 no-id.crt
+sign old-inter root ca.ext 200101 491001 rekeyed.crt
+cat no-id.crt inter.crt root.crt want.key > want.no-id
+"$cc" haproxy no-id.crt leaf.key no-id.pem <(cat rekeyed.crt chain.crt) 2> /dev/null
+same no-id.pem want.no-id "checks the signature if there is no key ID"
+
 "$cc" haproxy leaf.crt leaf.key piped.pem <(cat chain.crt)
 same piped.pem want.bundle "reads a chain from a pipe"
 
