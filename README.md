@@ -31,7 +31,7 @@ Converts certificates between PEM, PFX, DER, P7B and HAProxy bundles. One bash s
   Convert DER and P7B files to PEM first.
 - It stops if the key does not belong to the certificate, or if any certificate in the input is damaged.
 - It puts the certificate first and its issuers after it, whatever order they came in.
-  If several certificates fit the key, as after a renewal that kept it, it takes the one that ends last.
+  If several certificates fit the key, as after a renewal that kept it, it takes the newest one that is valid now.
   P7B and DER conversions have no key to identify the certificate, so they keep the order of the input.
 - It will not overwrite a file unless you put `-f` before the command. Even then it refuses to replace a link or a device.
   The new file keeps the owner, permissions and `setfacl` rules of the old one, so check that an old key file is not open to everyone.
