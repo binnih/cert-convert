@@ -121,14 +121,6 @@ cat inter.crt cross-expired.crt root-long.crt old-root.crt > roots.crt
 "$cc" -f haproxy leaf.crt leaf.key cross.pem roots.crt 2> /dev/null
 same cross.pem want.cross-expired "takes the root on its own if the older root's signature expired"
 
-# No key ID to go by, and a CA that kept its name but not its key. Some versions add a key ID unless there is one.
-echo '2.5.29.35=DER:3000' > no-id.ext
-sign leaf inter no-id.ext 200101 491001 no-id.crt
-sign old-inter root ca.ext 200101 491001 rekeyed.crt
-cat no-id.crt inter.crt root.crt want.key > want.no-id
-"$cc" haproxy no-id.crt leaf.key no-id.pem <(cat rekeyed.crt chain.crt) 2> /dev/null
-same no-id.pem want.no-id "checks the signature if there is no key ID"
-
 "$cc" haproxy leaf.crt leaf.key piped.pem <(cat chain.crt)
 same piped.pem want.bundle "reads a chain from a pipe"
 
@@ -139,6 +131,17 @@ cat name.crt inter.crt root.crt want.key > want.name
 same name.pem want.name "finds the issuer of a certificate that has no key ID for it"
 "$cc" -f haproxy name.crt leaf.key name.pem expired-last.crt 2> /dev/null
 same name.pem want.name "leaves out an expired issuer without a key ID to go by"
+sign old-inter root ca.ext 200101 491001 rekeyed.crt
+"$cc" -f haproxy name.crt leaf.key name.pem <(cat rekeyed.crt chain.crt) 2> /dev/null
+same name.pem want.name "checks the signature if there is no key ID to go by"
+for days in 2 3; do
+  openssl ecparam -name prime256v1 -genkey -noout -out ec-$days.key
+  openssl req -x509 -new -key ec-$days.key -subj /CN=ec -days $days -out ec-$days.crt
+done
+openssl x509 -req -in leaf.csr -CA ec-2.crt -CAkey ec-2.key -set_serial 6 -extfile name.ext -days 2 -out ec-leaf.crt 2> /dev/null
+cat ec-leaf.crt ec-2.crt want.key > want.ec
+"$cc" haproxy ec-leaf.crt leaf.key ec.pem <(cat ec-3.crt ec-2.crt) 2> /dev/null
+same ec.pem want.ec "checks an ECDSA signature too"
 "$cc" haproxy leaf.crt leaf.key only-expired.pem expired.crt
 cat leaf.crt expired.crt want.key > want.expired
 same only-expired.pem want.expired "keeps an expired issuer if there is no other"

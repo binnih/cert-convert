@@ -125,11 +125,24 @@ key_id() { # CERT Subject|Authority
   openssl x509 -in "$1" -noout -text | sed -n "/$2 Key Identifier/{n;s/keyid://;s/ //g;/^[0-9A-Fa-f:]*$/p;}"
 }
 
-# Whether ISSUER's key made the signature on CERT. Only that: ISSUER may be expired, or not be a root.
+# Whether ISSUER's key made the signature on CERT. Done by hand, because "openssl verify" in macOS
+# looks at a signature only when it has the whole chain up to the root.
+# shortcut: says yes to every ISSUER if the signature is not plain RSA or ECDSA, but RSA-PSS or Ed25519.
 signed_by() { # CERT ISSUER
-  # LibreSSL has no -partial_chain, but checks the signature without it.
-  # shortcut: does not notice a wrong ISSUER if CERT names its issuer by serial number only. CAs use key IDs.
-  [[ $({ openssl verify -partial_chain -CAfile "$2" "$1" || openssl verify -CAfile "$2" "$1"; } 2>&1) != *'signature failure'* ]]
+  local signed algorithm signature digest
+  # A certificate has three parts: what is signed, the algorithm, and the signature.
+  read -r signed algorithm signature <<< "$(openssl asn1parse -in "$1" | awk -F: '
+    $2 ~ /^d=1 / { if (!first) first = $1; last = $1 }
+    $2 ~ /^d=2 / && $3 ~ /OBJECT/ { algorithm = $4 }
+    END { print first, algorithm, last }')"
+  case $algorithm in
+    *WithRSAEncryption) digest=${algorithm%With*} ;;
+    ecdsa-with-SHA*) digest=sha${algorithm#*SHA} ;;
+    *) return 0 ;;
+  esac
+  openssl asn1parse -in "$1" -strparse "$signed" -noout -out /dev/stdout |
+    openssl dgst "-$digest" -verify <(openssl x509 -in "$2" -noout -pubkey) \
+      -signature <(openssl asn1parse -in "$1" -strparse "$signature" -noout -out /dev/stdout) > /dev/null 2>&1
 }
 
 # Print text that sorts the best certificate last: 1 if it is valid now, else 0, then EXTRA,
