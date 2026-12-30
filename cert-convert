@@ -40,6 +40,8 @@ check_out() {
   [ -n "$force" ] || [ ! -e "$1" ] || die "$1 already exists (use -f to overwrite)"
 }
 
+has_key() { grep -q 'PRIVATE KEY' "$1" || openssl pkey -inform DER -in "$1" -passin pass: -noout 2> /dev/null; }
+
 # Give NEW the owner and permissions of OLD, so a HAProxy that is not root can still
 # read a renewed file. Without the same group, stay private: another group could read the key.
 keep_access() { # OLD NEW
@@ -51,6 +53,11 @@ keep_access() { # OLD NEW
       return
     fi
     echo "cert-convert: warning: could not keep the owner of $1, so it belongs to you now" >&2
+  fi
+  # Everyone may read a certificate, so its permissions are not safe for a key.
+  if has_key "$2" && ! has_key "$1"; then
+    echo "cert-convert: warning: $1 did not hold a private key before, so only its owner can read it now" >&2
+    return
   fi
   # A + means extra access rules (setfacl). The group column then shows their upper limit, not
   # what the group may do, so never copy it: that could let the group read the key.
@@ -67,6 +74,8 @@ keep_access() { # OLD NEW
 # a file, or a new key beside an old certificate.
 save() { # FILE OUT [FILE OUT]
   local i=0 out=("$2" ${4+"$4"})
+  # openssl does not notice a full disk, so what it wrote to $tmp may be cut short.
+  head -c 8192 /dev/zero > "$tmp/room" || die "the temporary folder is full"
   while [ $# -gt 0 ]; do
     # Not local: the EXIT trap removes these.
     new[i]=$(mktemp "$2.XXXXXX")
@@ -112,14 +121,22 @@ key_id() { # CERT Subject|Authority
   openssl x509 -in "$1" -noout -text | sed -n "/$2 Key Identifier/{n;s/keyid://;s/ //g;/^[0-9A-Fa-f:]*$/p;}"
 }
 
+# Print when a certificate ends in a form that sorts by time, like 2027010800:36:19.
+end_date() { # CERT
+  openssl x509 -in "$1" -noout -enddate |
+    awk '{ printf "%s%02d%02d%s", $4, (index("JanFebMarAprMayJunJulAugSepOctNovDec", substr($1, 10)) + 2) / 3, $2, $3 }'
+}
+
 # Write each certificate in the given PEM files to $tmp/cert.001 and up.
 read_certs() {
   local file cert
-  for file in "$@"; do
-    grep -q -e '-----BEGIN CERTIFICATE-----' -- "$file" || die "no PEM certificate found in: $file"
-  done
   # LC_ALL=C: the awk in macOS stops at bytes that are not UTF-8, as in a PFX display name with ð.
-  for file in "$@"; do cat -- "$file"; echo; done | LC_ALL=C awk -v dir="$tmp" '
+  for file in "$@"; do
+    cat -- "$file" > "$tmp/in" # a pipe can be read only once
+    grep -q -e '-----BEGIN CERTIFICATE-----' "$tmp/in" || die "no PEM certificate found in: $file"
+    cat "$tmp/in"
+    echo
+  done | LC_ALL=C awk -v dir="$tmp" '
     # No ^: some Windows editors put a byte order mark before the first line.
     /-----BEGIN CERTIFICATE-----/ { $0 = "-----BEGIN CERTIFICATE-----"; file = sprintf("%s/cert.%03d", dir, ++n) }
     file { print > file }
@@ -135,18 +152,23 @@ read_certs() {
 # $tmp/key.pem first, then each issuer in turn. Servers need that order, and PFX
 # files and CA downloads do not guarantee it.
 build_chain() {
-  local key_pub cert current='' want want_id next id left
+  local key_pub cert current='' end last='' want want_id next id left
   read_certs "$@"
   key_pub=$(openssl pkey -in "$tmp/key.pem" -pubout)
   for cert in "$tmp"/cert.*; do
-    if [ "$(openssl x509 -in "$cert" -noout -pubkey)" = "$key_pub" ]; then current=$cert; break; fi
+    [ "$(openssl x509 -in "$cert" -noout -pubkey)" = "$key_pub" ] || continue
+    # A renewal can keep the key, so take the certificate that ends last.
+    end=$(end_date "$cert")
+    [[ $end > $last ]] || continue
+    current=$cert last=$end
   done
   [ -n "$current" ] || die "the private key does not match any of the certificates"
 
   : > "$tmp/chain.pem"
   while [ -n "$current" ]; do
-    # Not cat: only the certificate may come out, whatever else is in the file.
-    openssl x509 -in "$current" >> "$tmp/chain.pem"
+    # Through openssl, so only the certificate comes out, whatever else is in the file. Then through
+    # cat, which does notice a full disk: the rm below makes room again before save looks.
+    openssl x509 -in "$current" | cat >> "$tmp/chain.pem"
     want=$(openssl x509 -in "$current" -noout -issuer_hash)
     [ "$want" != "$(openssl x509 -in "$current" -noout -subject_hash)" ] || want=none # a root ends the chain
     want_id=$(key_id "$current" Authority)
@@ -204,10 +226,11 @@ split_pfx() { # IN.pfx CERT_OUT KEY_OUT
 pem_to_pfx() {
   load_pem "$@"
   get_password confirm
-  local compat=''
-  [ -z "$old_windows" ] || compat='-certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1'
-  # shellcheck disable=SC2086 # $compat is several options
-  openssl pkcs12 -export -in "$tmp/chain.pem" -inkey "$tmp/key.pem" $compat \
+  # Without this, LibreSSL and OpenSSL 1.1.1 use RC2, which OpenSSL 3 cannot read.
+  local encryption='-certpbe AES-256-CBC -keypbe AES-256-CBC -macalg sha256'
+  [ -z "$old_windows" ] || encryption='-certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1'
+  # shellcheck disable=SC2086 # $encryption is several options
+  openssl pkcs12 -export -in "$tmp/chain.pem" -inkey "$tmp/key.pem" $encryption \
     -passout env:CERT_PASSWORD -out "$tmp/out.pfx" || die "could not create the PFX"
   save "$tmp/out.pfx" "$3"
 }
