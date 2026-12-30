@@ -54,7 +54,7 @@ same renewed.pem want.bundle "picks the right one of two issuers with the same n
 
 # The same CA certificate, but expired. Only "openssl ca" can set past dates in every version.
 printf '%s\n' '[ca]' default_ca=d '[d]' database=index new_certs_dir=. serial=serial crlnumber=serial \
-  default_md=sha256 default_crl_days=2 policy=p '[p]' commonName=supplied > ca.cnf
+  default_md=sha256 default_crl_days=2 unique_subject=no policy=p '[p]' commonName=supplied > ca.cnf
 touch index; echo 10 > serial
 openssl ca -config ca.cnf -batch -notext -in inter.csr -cert root.crt -keyfile root.key -extfile ca.ext \
   -startdate 200101000000Z -enddate 200201000000Z -out expired.crt 2> /dev/null
@@ -64,6 +64,20 @@ for order in first last; do
   "$cc" haproxy leaf.crt leaf.key "expired-$order.pem" "expired-$order.crt" 2> /dev/null
   same "expired-$order.pem" want.bundle "leaves out an expired issuer that comes $order"
 done
+
+# Two certificates for one key, as after a renewal that kept it. As text, Oct sorts before Sep.
+for end in 490930 491001; do
+  openssl ca -config ca.cnf -batch -notext -in leaf.csr -cert inter.crt -keyfile inter.key -extfile leaf.ext \
+    -startdate 200101000000Z -enddate ${end}000000Z -out leaf-$end.crt 2> /dev/null
+done
+cat leaf-491001.crt inter.crt root.crt want.key > want.renewal
+for order in "490930 491001" "491001 490930"; do
+  "$cc" -f haproxy <(cat "leaf-${order% *}.crt" "leaf-${order#* }.crt") leaf.key renewal.pem chain.crt 2> /dev/null
+  same renewal.pem want.renewal "takes the certificate that ends last from $order"
+done
+
+"$cc" haproxy leaf.crt leaf.key piped.pem <(cat chain.crt)
+same piped.pem want.bundle "reads a chain from a pipe"
 
 echo 'authorityKeyIdentifier=issuer:always' > name.ext
 openssl x509 -req -in leaf.csr -CA inter.crt -CAkey inter.key -set_serial 5 -extfile name.ext -days 2 -out name.crt 2> /dev/null
@@ -82,6 +96,9 @@ same twice.pem want.bundle "writes the root once when both files hold it"
 "$cc" pem-to-pfx leaf.crt leaf.key site.pfx chain.crt
 "$cc" pfx-to-pem site.pfx site
 same site-crt.pem want.crt "PFX round trip keeps the chain"
+openssl pkcs12 -in site.pfx -info -noout -passin env:CERT_PASSWORD 2> info
+if grep pbeWithSHA1 info; then fail "a normal PFX uses old encryption"; fi
+openssl asn1parse -inform DER -in site.pfx | tail -5 | grep ':sha256$' > /dev/null || fail "a normal PFX did not use a SHA-256 MAC"
 same site-key.pem want.key "PFX round trip keeps the key"
 [ "$(mode site-key.pem)" = -rw------- ] || fail "key mode is $(mode site-key.pem)"
 
@@ -201,6 +218,15 @@ same site.pem want.nochain "-f overwrites"
 [ "$(mode site.pem)" = -r--r----- ] || fail "-f changed the mode to $(mode site.pem)"
 [ "$(ls -ln site.pem | awk '{ print $4 }')" = "$gid" ] || fail "-f changed the group"
 
+openssl x509 -in leaf.crt -outform DER -out public.der
+cp leaf.crt public.pem
+chmod 644 public.pem public.der
+"$cc" -f haproxy public.pem leaf.key public.pem 2> warning
+grep -q "did not hold a private key before" warning || fail "no warning about a key in a public file"
+"$cc" -f pem-to-der leaf.key public.der 2> /dev/null
+[ "$(mode public.pem) $(mode public.der)" = "-rw------- -rw-------" ] || fail "everyone can read a key that replaced a certificate"
+echo "ok: -f does not give a key the permissions of a certificate"
+
 # Stand-ins that fail, as for a user who may not change the owner or the group
 mkdir no-chown no-chgrp
 printf '#!/bin/sh\nexit 1\n' | tee no-chown/chown no-chgrp/chown > no-chgrp/chgrp
@@ -236,6 +262,15 @@ echo old | tee pair-old.key > pair-old.cert
 refuses "could not write pair-old.cert" env PATH="$PWD/disk-full:$PATH" "$cc" -f split want.bundle pair-old
 same pair-old.key pair-old.cert "a failed split keeps the old key with the old certificate"
 [ "$(ls pair-old.*)" = "$(printf 'pair-old.cert\npair-old.key')" ] || fail "a failed split left a copy of the key"
+
+# The same while the chain is written: that cat reads a pipe, so it gets no arguments.
+mkdir temp-full
+printf '#!/bin/sh\n[ $# -eq 0 ] || exec /bin/cat "$@"\necho temp-full >&2\nexit 1\n' > temp-full/cat
+chmod +x temp-full/cat
+refuses "temp-full" env PATH="$PWD/temp-full:$PATH" "$cc" haproxy leaf.crt leaf.key bad.pem chain.crt
+# A limit on file size makes writes fail like a full disk does.
+# shellcheck disable=SC2016 # the inner bash expands $1
+refuses "temporary folder is full" bash -c 'trap "" XFSZ; ulimit -f 1; "$1" der-to-pem key.der bad.pem' - "$cc"
 
 # Stand-ins for mv: one fails, one is stopped before it renames, one just after
 mkdir mv-fails mv-stopped mv-then-stopped temp
