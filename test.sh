@@ -65,15 +65,29 @@ for order in first last; do
   same "expired-$order.pem" want.bundle "leaves out an expired issuer that comes $order"
 done
 
-# Two certificates for one key, as after a renewal that kept it. As text, Oct sorts before Sep.
-for end in 490930 491001; do
-  openssl ca -config ca.cnf -batch -notext -in leaf.csr -cert inter.crt -keyfile inter.key -extfile leaf.ext \
-    -startdate 200101000000Z -enddate ${end}000000Z -out leaf-$end.crt 2> /dev/null
+sign() { # NAME CA EXT START END OUT
+  openssl ca -config ca.cnf -batch -notext -in "$1.csr" -cert "$2.crt" -keyfile "$2.key" -extfile "$3" \
+    -startdate "${4}000000Z" -enddate "${5}000000Z" -out "$6" 2> /dev/null
+}
+# Certificates for one key, as after renewals that kept it. As text, Oct sorts before Sep.
+sign leaf inter leaf.ext 200930 491002 leaf-older.crt
+sign leaf inter leaf.ext 201001 490930 leaf-tie.crt
+sign leaf inter leaf.ext 201001 491001 leaf-best.crt
+sign leaf inter leaf.ext 201002 201003 leaf-expired.crt
+sign leaf inter leaf.ext 480101 491003 leaf-future.crt
+cat leaf-best.crt inter.crt root.crt want.key > want.renewal
+for order in "older tie best expired future" "future expired best tie older"; do
+  for name in $order; do cat "leaf-$name.crt"; done > renewals.crt
+  "$cc" -f haproxy renewals.crt leaf.key renewal.pem chain.crt 2> /dev/null
+  same renewal.pem want.renewal "takes the newest valid certificate from: $order"
 done
-cat leaf-491001.crt inter.crt root.crt want.key > want.renewal
-for order in "490930 491001" "491001 490930"; do
-  "$cc" -f haproxy <(cat "leaf-${order% *}.crt" "leaf-${order#* }.crt") leaf.key renewal.pem chain.crt 2> /dev/null
-  same renewal.pem want.renewal "takes the certificate that ends last from $order"
+
+sign inter root ca.ext 200101 491001 inter-long.crt
+cat leaf.crt inter-long.crt root.crt want.key > want.long
+for order in "inter inter-long" "inter-long inter"; do
+  cat "${order% *}.crt" "${order#* }.crt" root.crt > issuers.crt
+  "$cc" -f haproxy leaf.crt leaf.key long.pem issuers.crt 2> /dev/null
+  same long.pem want.long "takes the issuer that ends last from: $order"
 done
 
 "$cc" haproxy leaf.crt leaf.key piped.pem <(cat chain.crt)
@@ -220,12 +234,19 @@ same site.pem want.nochain "-f overwrites"
 
 openssl x509 -in leaf.crt -outform DER -out public.der
 cp leaf.crt public.pem
-chmod 644 public.pem public.der
+touch public.pfx
+chmod 644 public.pem public.der public.pfx
 "$cc" -f haproxy public.pem leaf.key public.pem 2> warning
 grep -q "did not hold a private key before" warning || fail "no warning about a key in a public file"
 "$cc" -f pem-to-der leaf.key public.der 2> /dev/null
-[ "$(mode public.pem) $(mode public.der)" = "-rw------- -rw-------" ] || fail "everyone can read a key that replaced a certificate"
-echo "ok: -f does not give a key the permissions of a certificate"
+"$cc" -f pem-to-pfx leaf.crt leaf.key public.pfx 2> /dev/null
+for file in public.*; do [ "$(mode "$file")" = -rw------- ] || fail "everyone can read the new key in $file"; done
+echo "ok: -f does not give a key the permissions of a file without one"
+chmod 640 public.*
+"$cc" -f pem-to-der leaf.key public.der
+"$cc" -f pem-to-pfx leaf.crt leaf.key public.pfx
+[ "$(mode public.der) $(mode public.pfx)" = "-rw-r----- -rw-r-----" ] || fail "-f changed the mode of a file that held a key"
+echo "ok: -f keeps the permissions of a DER key and a PFX"
 
 # Stand-ins that fail, as for a user who may not change the owner or the group
 mkdir no-chown no-chgrp

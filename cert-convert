@@ -40,7 +40,11 @@ check_out() {
   [ -n "$force" ] || [ ! -e "$1" ] || die "$1 already exists (use -f to overwrite)"
 }
 
-has_key() { grep -q 'PRIVATE KEY' "$1" || openssl pkey -inform DER -in "$1" -passin pass: -noout 2> /dev/null; }
+# In DER, a private key and a PFX start with a version number, 0 to 3. A certificate does not.
+has_key() {
+  grep -q 'PRIVATE KEY' "$1" ||
+    openssl asn1parse -inform DER -in "$1" 2> /dev/null | sed -n 2p | grep -q 'INTEGER *:0[0-3]$'
+}
 
 # Give NEW the owner and permissions of OLD, so a HAProxy that is not root can still
 # read a renewed file. Without the same group, stay private: another group could read the key.
@@ -121,10 +125,13 @@ key_id() { # CERT Subject|Authority
   openssl x509 -in "$1" -noout -text | sed -n "/$2 Key Identifier/{n;s/keyid://;s/ //g;/^[0-9A-Fa-f:]*$/p;}"
 }
 
-# Print when a certificate ends in a form that sorts by time, like 2027010800:36:19.
-end_date() { # CERT
-  openssl x509 -in "$1" -noout -enddate |
-    awk '{ printf "%s%02d%02d%s", $4, (index("JanFebMarAprMayJunJulAugSepOctNovDec", substr($1, 10)) + 2) / 3, $2, $3 }'
+# Print text that sorts the best certificate last: 1 if it is valid now, else 0, then EXTRA,
+# then the date to go by and the end date, like 2027010800:36:19.
+rank() { # CERT notBefore|notAfter [EXTRA]
+  openssl x509 -in "$1" -noout -startdate -enddate |
+    awk -F '[= ]+' -v by="$2" -v extra="${3:-}" -v now="$(date -u +%Y%m%d%H:%M:%S)" '
+      { date[$1] = sprintf("%s%02d%02d%s", $5, (index("JanFebMarAprMayJunJulAugSepOctNovDec", $2) + 2) / 3, $3, $4) }
+      END { printf "%d%s%s%s", (date["notBefore"] <= now && now <= date["notAfter"]), extra, date[by], date["notAfter"] }'
 }
 
 # Write each certificate in the given PEM files to $tmp/cert.001 and up.
@@ -152,15 +159,16 @@ read_certs() {
 # $tmp/key.pem first, then each issuer in turn. Servers need that order, and PFX
 # files and CA downloads do not guarantee it.
 build_chain() {
-  local key_pub cert current='' end last='' want want_id next id left
+  local key_pub cert current='' rank last='' want want_id next id fits left
   read_certs "$@"
   key_pub=$(openssl pkey -in "$tmp/key.pem" -pubout)
   for cert in "$tmp"/cert.*; do
     [ "$(openssl x509 -in "$cert" -noout -pubkey)" = "$key_pub" ] || continue
-    # A renewal can keep the key, so take the certificate that ends last.
-    end=$(end_date "$cert")
-    [[ $end > $last ]] || continue
-    current=$cert last=$end
+    # A renewal can keep the key, so take the newest certificate. Not the one that ends last:
+    # CAs make them ever shorter, so a new one can end before the old one.
+    rank=$(rank "$cert" notBefore)
+    [[ $rank > $last ]] || continue
+    current=$cert last=$rank
   done
   [ -n "$current" ] || die "the private key does not match any of the certificates"
 
@@ -173,17 +181,18 @@ build_chain() {
     [ "$want" != "$(openssl x509 -in "$current" -noout -subject_hash)" ] || want=none # a root ends the chain
     want_id=$(key_id "$current" Authority)
     rm "$current"
-    next=''
+    next='' last=''
     for cert in "$tmp"/cert.*; do
       [ -e "$cert" ] || continue
       [ "$(openssl x509 -in "$cert" -noout -subject_hash)" = "$want" ] || continue
       # A CA that renews with a new key keeps its name, so another key ID means the wrong one.
       id=$(key_id "$cert" Subject)
       [ "$id" = "$want_id" ] || [ -z "$id" ] || [ -z "$want_id" ] || continue
-      # It can also renew with the same key, so use an expired one only if there is no other.
-      openssl x509 -in "$cert" -noout -checkend 0 > /dev/null || { next=${next:-$cert}; continue; }
-      next=$cert
-      [ "$id" != "$want_id" ] || break
+      # It can also renew with the same key. Both fit then, so take the one that ends last.
+      [ "$id" = "$want_id" ] && fits=1 || fits=0
+      rank=$(rank "$cert" notAfter "$fits")
+      [[ $rank > $last ]] || continue
+      next=$cert last=$rank
     done
     current=$next
   done
